@@ -144,11 +144,12 @@ def _line(mut plan: Plan, line: Span[UInt8, _], newline: Bool, start: Int = 0) r
             var copies = edit.copies(stage.seen, not edit.address or contains_bytes(line, edit.address))
             if stage.seen == stage.limit: plan.stop = True
             if copies == 0: return
-            if copies == 2:
+            if copies > 1:
                 var upstream_stop = plan.stop
                 plan.stop = False
-                _line(plan, line, True, i + 1)
-                if plan.stop: return
+                for _ in range(copies - 1):
+                    _line(plan, line, True, i + 1)
+                    if plan.stop: return
                 plan.stop = upstream_stop
                 _line(plan, line, terminated, i + 1)
                 return
@@ -180,17 +181,34 @@ def _line(mut plan: Plan, line: Span[UInt8, _], newline: Bool, start: Int = 0) r
                 _line(plan, text.as_bytes(), terminated, i + 1)
             return
         elif stage.op == FILTER:
-            var fits = not stage.exact or len(line) == stage.pattern.byte_length()
-            if (fits and contains_bytes(line, stage.pattern, stage.fold)) == stage.invert:
+            var hit = False
+            for term in stage.terms:
+                if term.matches(line, stage.fold, stage.exact):
+                    hit = True
+                    break
+            var selected = hit != stage.invert
+            var separator = False
+            if selected:
+                if stage.after:
+                    separator = stage.matched != 0 and stage.seen > stage.context_end + 1
+                    stage.context_end = stage.seen + stage.after
+                stage.matched += 1
+                if stage.quiet or stage.matched == stage.limit:
+                    plan.stop = True
+                if stage.quiet or stage.count_only:
+                    return
+            elif stage.seen > stage.context_end:
                 return
-            stage.matched += 1
-            if stage.quiet or stage.matched == stage.limit:
-                plan.stop = True
-            if stage.quiet or stage.count_only:
-                return
+            var number = stage.seen if stage.number else 0
+            if separator:
+                var upstream_stop = plan.stop
+                plan.stop = False
+                _line(plan, StringSlice("--").as_bytes(), True, i + 1)
+                if plan.stop: return
+                plan.stop = upstream_stop
             terminated = True
-            if stage.number:
-                var numbered = String(stage.seen) + ":" + String(StringSlice(from_utf8=line))
+            if number:
+                var numbered = String(number) + (":" if selected else "-") + String(StringSlice(from_utf8=line))
                 _line(plan, numbered.as_bytes(), True, i + 1)
                 return
     _emit(plan.output, line, terminated)
@@ -465,6 +483,7 @@ struct Program(Movable):
                 ref stage = plan.stages[j]
                 stage.seen = 0
                 stage.matched = 0
+                stage.context_end = 0
                 if stage.limit == 0:
                     plan.stop = True
             self.last_pipeline = i

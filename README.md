@@ -137,12 +137,18 @@ rg -F /favicon.ico examples/requests.txt
 grep -x '404 GET /old' examples/requests.txt
 grep -v /health examples/requests.txt | wc -l
 rg -m 2 /jobs examples/requests.txt | cut -d ' ' -f1
+rg -n '^404 |^500 ' examples/requests.txt
+rg -n 'POST|DELETE' examples/requests.txt -A1
+grep -En '^200 |/health$' examples/requests.txt | head -3
+grep -n -e /jobs -e /health examples/requests.txt
+rg 'favicon\.ico$' examples/requests.txt
 ```
 
 ### Edit without modifying the file
 
 ```mash
 sed -n '3,6p' examples/requests.txt
+sed -n '1,2p;6p;9,10p' examples/requests.txt
 sed '1,2d' examples/requests.txt | head -2
 sed -n '/POST/p' examples/requests.txt
 sed '/404/!d' examples/requests.txt
@@ -239,24 +245,34 @@ Embedded plans and the Jojo session bridge do not read implicit stdin.
 | `basename`, `dirname` | one name with optional suffix for basename; one or more paths for dirname |
 | `cat` | one file or pipeline pass-through, `-n` or `-b` for numbering |
 | `head`, `tail` | default 10, `-N`, `-nN` or `-n N`, file or pipe; also `tail -n +N` |
-| `sed` | single script, optional `-n` and `-e`, print, delete or literal substitution |
+| `sed` | single script, optional `-n` and `-e`, print, delete or literal substitution; also numeric print lists under `-n` |
 | `cut` | `-f`, `-b`, `-c` with ranges, ASCII `-d` and `-s`; file or pipe |
 | `tr` | stream input; ASCII translations, ranges, selected classes, `-d` or `-s` |
 | `sort` | C-locale text order; `-r`, `-u`, or both. In-memory only |
 | `uniq` | adjacent runs, optionally `-c` (counts), `-d` (repeated) or `-u` (singletons) |
-| `grep`, `rg` | literal pattern, one file or pipe, `-Fivnx`, `-e PATTERN`, `-m N`, terminal `-c` or `-q` |
+| `grep`, `rg` | one file or pipe, `-Fivnx`, repeated `-e PATTERN`, anchors, `-A N`, `-m N`, terminal `-c` or `-q` |
 | `wc` | one file or final pipeline stage; one of `-l` (LF), `-w` (GNU C locale: printable non-space bytes start words) or `-c` (bytes) |
+
+Search supports literal text with optional leading `^` and trailing `$`.
+`rg` and `grep -E` also accept literal alternatives and escaped regex
+punctuation, e.g. `rg -n '^def |^struct |stage\.limit' engine.mojo`.
+Use `-F` for literal punctuation including pipes. Positive after-context
+(`-A3` or `-A 3`) merges adjacent groups, prints `--` between separate
+groups and uses `-` for numbered context lines. Combining context with
+`-m`, `-q` or `-c` requires Bash.
 
 Examples: `sed -n '10,20p'`, `sed '1d'`, `sed '/debug/!d'`,
 `sed 's#old#new#g'`, `cut -d: -f1,3-`, `tr '[:lower:]' '[:upper:]'`.
 Sed addresses can be a positive line number, numeric range (including
 `N,$`), or a literal search between slashes. Negation is supported.
-Regular expressions, replacement backreferences, in-place editing and
-multiple scripts require Bash. Translation cannot alter LF. Byte cuts
+With `sed -n '24,43p;94,123p;248,280p'`, Mash scans once and stops at
+line 280. Overlapping print ranges repeat lines in input order. Sed regex,
+replacement backreferences, in-place editing and other multi-command
+scripts require Bash. Translation cannot alter LF. Byte cuts
 must leave valid UTF-8; splitting a code point can cause a runtime error.
 
 Use `head -20`, not `head 20`: Bash treats 20 as a filename.
-Expansions, redirection, regex, recursive directory search and general
+Expansions, output redirection, general regex, recursive directory search and
 external commands require Bash. Native execution does not consult shell
 functions, PATH overrides, aliases, startup files or tool configuration.
 It does not emulate terminal formatting, binary-file detection, exotic
@@ -327,6 +343,8 @@ Tests also require Python 3, Bash, GNU coreutils, grep, sed, awk and ripgrep.
 pixi run test                       # build, Mojo units and CLI behavior
 python3 tests.py -v                 # CLI only, after building
 python3 tests.py -k readme          # cookbook only
+python3 tests.py -k checkout        # real source-inspection commands
+python3 bench.py --checkout --runs 21
 python3 bench.py --runs 20          # verify output before timing
 python3 bench.py --runs 21 --baseline /path/to/previous/mash
 ```
@@ -338,6 +356,24 @@ checks unsupported syntax, no partial execution, session markers, quoting,
 UTF-8, long rows and missing final newlines. These are behavioral checks,
 not a line-coverage percentage or a guarantee of Bash compatibility.
 The benchmark alternates fresh process launches with warm filesystem caches.
+
+### Checkout commands
+
+`--checkout` runs 36 read-only commands against Mash's own source files.
+All 36 ran with `--native-only` (4 on `8245b6e`). The CLI suite checks
+stdout, stderr and exit status against Bash. These commands were selected
+to exercise the new paths, not to estimate coverage of arbitrary scripts.
+
+On one shared Linux host, the median of the 36 Bash/Mash time ratios
+was 3.64x (21 launches per command, including startup). Examples in ms:
+
+| Expression | Bash | Mash |
+| --- | ---: | ---: |
+| `sed -n '24,43p;94,123p;248,280p' engine.mojo` | 4.829 | 1.574 |
+| `rg -n '^def \|^struct ' engine.mojo \| head -12` | 7.455 | 1.579 |
+| `rg -n -A17 'block_counts\|heap_windows' tests.py` | 6.467 | 1.825 |
+
+### Synthetic benchmarks at 8245b6e
 
 One shared Linux host, median wall time in ms, 21 runs per command,
 including startup. Previous Mash is `fca0a2e`. The last column divides

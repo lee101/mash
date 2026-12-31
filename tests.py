@@ -9,6 +9,8 @@ import subprocess
 import tempfile
 import unittest
 
+from bench import CHECKOUT
+
 
 MASH = Path(__file__).resolve().with_name("mash")
 
@@ -229,11 +231,63 @@ class ShellTests(unittest.TestCase):
         self.assertEqual(result.stdout, b"once\n")
         self.assertIn(b"sort exceeds", result.stderr)
 
+    def test_checkout(self):
+        self.cwd = MASH.parent
+        self.env = dict(self.env, PWD=str(self.cwd))
+        self.check_cases(CHECKOUT)
+
+    def test_search_terms(self):
+        self.check_cases([
+            f"{tool} {flags} '{pattern}' data"
+            for tool in ("rg", "grep -E")
+            for flags in ("-n", "-ic", "-x", "-v", "-m 2", "-q")
+            for pattern in ("^alpha", "beta$", "^$", "^alpha$|^ALPHA ", "alpha|beta",
+                            "alpha|pha", "notfound|missing", "alpha$|^x")
+        ] + [
+            "grep '^a' data", "grep -n 'a$' data", "grep -e '^a' -e 'beta$' data",
+            "rg -n -e alpha -e beta data", "rg -F -e x.y -e 'a|b' data",
+            "rg --fixed-strings '^alpha' data", "grep --fixed-strings 'x.y' data",
+            "cat data | rg -i '^a|beta$' | head -2", "rg -n '^second$' 'no newline'",
+            "rg 'abc|^$' empty || echo missing", "grep -E 'x|y' data | wc -l",
+            "rg -n '^$|^beta$' data && echo found", "echo 'a|b' | grep -F 'a|b'",
+            r"rg -n '^x\.y$|^beta$' data", r"grep -En '^x\.y$|^beta$' data",
+            r"echo 'a|b' | rg 'a\|b'", r"echo '$' | rg '^\$$'",
+            r"echo '(test)' | rg '\(test\)'", r"echo 'é' | rg '^é$|test'",
+        ])
+
+    def test_after_context(self):
+        self.check_cases([
+            f"seq 12 | {tool} {flags} -e 2 -e 6 -e 8 {pipeline}"
+            for tool in ("rg", "grep")
+            for flags in ("-A 1", "-nA2", "-A3 -n", "-A20", "-nvA1")
+            for pipeline in ("", "| head -3", "| wc -l")
+        ] + [
+            "head -6 data | grep -nA1 -e alpha -e xay",
+            "rg -A1 -n first 'no newline'",
+            "rg -A1 missing data || echo missing",
+        ])
+
+    def test_sed_print_lists(self):
+        self.check_cases([
+            "sed -n '1p;3,5p;7p' data",
+            "sed -n ' 5p; 2,4p ; 3p;3p;' data",
+            "sed -n '4,$p;2p' data", "sed -n '1p;3,$p' data",
+            "sed -n '1,4p;2,5p' data | head -3",
+            "sed -n '2p;2p;2p' 'no newline'",
+            "cat data | sed -n '1,3p;3p;3p' | tail -3",
+        ])
+
     def test_whole_expression_fallback(self):
         self.check_cases([
             "echo once && printf '%d\\n' 42",
             "echo once; echo \"$PWD\"",
-            "echo once; grep '^a' data",
+            "echo once; grep '^a.*a' data",
+            "grep 'alpha|beta' data", "grep -E '^(alpha|beta)' data",
+            "rg -A0 alpha data", "grep -A2 -m 1 alpha data",
+            r"rg '\w+' data", r"grep 'a\|b' data", "rg 'a$b' data",
+            "rg -- alpha data -A3", "rg alpha data -A1 extra",
+            "rg 'foo|b.ta' data", "rg -e alpha -e 'b.ta' data",
+            "sed -n '1p;2d' data", "sed -n '1p;/alpha/p' data",
             "echo once; rg 'a.*a' data",
             "echo once; cat data | sort -n | head -2",
             "echo once; ls entries/item-0?",

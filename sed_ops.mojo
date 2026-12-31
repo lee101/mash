@@ -1,4 +1,4 @@
-"""A single, pre-parsed sed edit over a stream of logical lines."""
+"""A pre-parsed sed edit or numeric print list over logical lines."""
 from mojo_search import contains_bytes
 
 
@@ -18,6 +18,18 @@ def _address(data: Span[UInt8, _], mut i: Int) raises -> Int:
         raise Error("expected positive sed address")
     _spaces(data, i)
     return n
+
+
+def _range(data: Span[UInt8, _], mut i: Int) raises -> Tuple[Int, Int]:
+    var first = _address(data, i)
+    if i == len(data) or data[i] != 44: return first, first
+    i += 1
+    _spaces(data, i)
+    if i < len(data) and data[i] == 36:
+        i += 1
+        _spaces(data, i)
+        return first, -1
+    return first, max(first, _address(data, i))
 
 
 def _literal(
@@ -58,6 +70,7 @@ struct SedOp(Copyable, Movable):
     var all_matches: Bool
     var address: String
     var negate: Bool
+    var extra: List[Tuple[Int, Int]]
 
     def __init__(out self):
         self.first = 1
@@ -69,6 +82,7 @@ struct SedOp(Copyable, Movable):
         self.all_matches = False
         self.address = String()
         self.negate = False
+        self.extra = List[Tuple[Int, Int]]()
 
     def __init__(out self, script: String, quiet: Bool) raises:
         self = Self()
@@ -84,17 +98,7 @@ struct SedOp(Copyable, Movable):
             if not self.address: raise Error("empty address")
             _spaces(data, i)
         elif i < len(data) and data[i] >= 48 and data[i] <= 57:
-            self.first = _address(data, i)
-            self.last = self.first
-            if i < len(data) and data[i] == 44:
-                i += 1
-                _spaces(data, i)
-                if i < len(data) and data[i] == 36:
-                    i += 1
-                    _spaces(data, i)
-                    self.last = -1
-                else:
-                    self.last = max(self.first, _address(data, i))
+            self.first, self.last = _range(data, i)
         if i < len(data) and data[i] == 33:
             self.negate = True
             i += 1
@@ -119,6 +123,15 @@ struct SedOp(Copyable, Movable):
         elif self.action != 112 and self.action != 100:  # p, d
             raise Error("unsupported sed action")
         _spaces(data, i)
+        if quiet and self.action == 112 and not self.negate and not self.address:
+            while i < len(data) and data[i] == 59:
+                i += 1
+                _spaces(data, i)
+                if i == len(data): break
+                self.extra.append(_range(data, i))
+                if i == len(data) or data[i] != 112: raise Error("expected print")
+                i += 1
+                _spaces(data, i)
         if i != len(data):
             raise Error("unsupported sed suffix")
 
@@ -126,6 +139,11 @@ struct SedOp(Copyable, Movable):
     def copies(self, number: Int, address_match: Bool = True) -> Int:
         """Number of unmodified copies; -1 means a substitution is required."""
         var selected = number >= self.first and (self.last < 0 or number <= self.last) and address_match
+        if self.extra:
+            var count = Int(selected)
+            for span in self.extra:
+                count += Int(number >= span[0] and (span[1] < 0 or number <= span[1]))
+            return count
         if selected == self.negate:
             return Int(not self.quiet)
         if self.action == 112:
@@ -136,18 +154,23 @@ struct SedOp(Copyable, Movable):
 
     def last_input(self) -> Int:
         if self.quiet and self.action == 112 and not self.negate:
-            return self.last
+            var end = self.last
+            for span in self.extra:
+                if end < 0 or span[1] < 0: return -1
+                end = max(end, span[1])
+            return end
         return -1
 
     def apply(self, line: StringSlice, number: Int) raises -> String:
         var copies = self.copies(number, not self.address or contains_bytes(line.as_bytes(), self.address))
         if copies == 0:
             return ""
-        if copies == 2:
-            var twice = String(line, "\n")
-            twice += line
-            twice += "\n"
-            return twice^
+        if copies > 1:
+            var repeated = String()
+            for _ in range(copies):
+                repeated += line
+                repeated += "\n"
+            return repeated^
         if copies == 1:
             return String(line, "\n")
         if not self.all_matches:

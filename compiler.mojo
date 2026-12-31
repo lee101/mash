@@ -8,6 +8,7 @@ from tr_ops import TrOp
 from predicates import validate_predicate
 from sequence import Sequence
 from awk_ops import AwkOp
+from search_ops import Term, compile_terms
 
 comptime HEAD = 1
 comptime FILTER = 2
@@ -34,6 +35,9 @@ struct Stage(Copyable, Movable):
     var quiet: Bool
     var count_only: Bool
     var exact: Bool
+    var terms: List[Term]
+    var after: Int
+    var context_end: Int
     var seen: Int
     var matched: Int
     var slot: Int
@@ -48,6 +52,9 @@ struct Stage(Copyable, Movable):
         self.quiet = False
         self.count_only = False
         self.exact = False
+        self.terms = List[Term]()
+        self.after = 0
+        self.context_end = 0
         self.seen = 0
         self.matched = 0
         self.slot = 0
@@ -133,14 +140,24 @@ def _count(value: StringSlice) raises -> Int:
 def _filter(mut plan: Plan, args: List[String], first: Bool, last: Bool) raises:
     var stage = Stage(FILTER)
     var fixed = False
+    var ere = False
+    var patterns = List[String]()
+    var options_done = False
     var i = 1
     while i < len(args) and args[i].startswith("-") and args[i] != "-":
         if args[i] == "--":
+            options_done = True
             i += 1
             break
         if args[i] == "-e":
+            if i + 1 >= len(args): raise Error("missing pattern")
+            patterns.append(args[i + 1])
+            i += 2
+            continue
+        if args[i] == "--fixed-strings":
+            fixed = True
             i += 1
-            break
+            continue
         if args[i] == "-m" and i + 1 < len(args):
             stage.limit = _count(args[i + 1])
             i += 2
@@ -149,8 +166,20 @@ def _filter(mut plan: Plan, args: List[String], first: Bool, last: Bool) raises:
             stage.limit = _count(StringSlice(unsafe_from_utf8=args[i].as_bytes()[2:]))
             i += 1
             continue
-        for b in args[i].as_bytes()[1:]:
+        var option = args[i].as_bytes()
+        for j in range(1, len(option)):
+            var b = option[j]
             if b == 70: fixed = True
+            elif b == 65:
+                if j + 1 == len(option):
+                    i += 1
+                    if i >= len(args): raise Error("missing context count")
+                    stage.after = _count(args[i])
+                else:
+                    stage.after = _count(StringSlice(unsafe_from_utf8=option[j + 1:]))
+                if stage.after == 0: raise Error("zero context differs between search tools")
+                break
+            elif b == 69 and args[0] == "grep": ere = True
             elif b == 99 and last: stage.count_only = True
             elif b == 113 and last: stage.quiet = True
             elif b == 105: stage.fold = True
@@ -159,14 +188,28 @@ def _filter(mut plan: Plan, args: List[String], first: Bool, last: Bool) raises:
             elif b == 120: stage.exact = True
             else: raise Error("unsupported search option")
         i += 1
-    if i == len(args) or args[i].find("\n") >= 0:
-        raise Error("expected single pattern")
-    if not fixed:
-        for c in ".*+?[](){}^$|\\".as_bytes():
-            for b in args[i].as_bytes():
-                if c == b: raise Error("regex requires external search")
-    stage.pattern = args[i]
-    _operand(plan, args, i + 1, first)
+    if fixed and ere: raise Error("conflicting matchers")
+    if not patterns:
+        if i == len(args): raise Error("missing pattern")
+        patterns.append(args[i])
+        i += 1
+    for pattern in patterns:
+        compile_terms(stage.terms, pattern, fixed, ere or args[0] == "rg")
+    # rg also accepts an after-context option following the file operand.
+    if args[0] == "rg" and not options_done and i + 1 < len(args) and args[i + 1].startswith("-A"):
+        if stage.after or not first: raise Error("ambiguous context")
+        if i + 3 == len(args) and args[i + 1] == "-A":
+            stage.after = _count(args[i + 2])
+        elif i + 2 == len(args):
+            stage.after = _count(StringSlice(unsafe_from_utf8=args[i + 1].as_bytes()[2:]))
+        else:
+            raise Error("unexpected context arguments")
+        if not stage.after: raise Error("zero context")
+        _operand(plan, [args[0], args[i]], 1, first)
+    else:
+        _operand(plan, args, i, first)
+    if stage.after and (stage.limit >= 0 or stage.quiet or stage.count_only):
+        raise Error("context with limited or suppressed output")
     plan.stages.append(stage^)
 
 
