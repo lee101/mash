@@ -62,7 +62,7 @@ mapping and rerun the tests before changing compilers.
 
 ## Cookbook
 
-Each of the 48 lines below is a separate expression to pass to `./mash -c` from
+Each of the 72 lines below is a separate expression to pass to `./mash -c` from
 the repository root. Quote the **whole** expression so your outer shell
 doesn't handle the pipes. For example:
 
@@ -72,6 +72,50 @@ doesn't handle the pipes. For example:
 
 `tests.py` extracts every cookbook line, checks that Mash plans it as
 native, and compares stdout, stderr and exit status with Bash.
+
+### Check files and branch
+
+```mash
+[ -f examples/requests.txt ] && echo found
+test -d examples && ls examples
+[ ! -s examples/requests.txt ] || echo nonempty
+test -n 'two words' && [ 12 -gt 3 ] && echo yes
+! grep -q DELETE examples/requests.txt && echo clean
+: ready; echo 'start' # a comment, not an argument
+```
+
+### Read from a file as stdin
+
+```mash
+wc -l < examples/requests.txt
+< examples/requests.txt head -2
+tr A-Z a-z <examples/requests.txt | head -1
+sort -u < examples/requests.txt | wc -l
+grep POST < examples/requests.txt | cut -d ' ' -f1
+sed -n '2,4p' < examples/requests.txt | cat -n
+```
+
+### Select fields and records
+
+```mash
+awk '{print $1,$NF}' examples/requests.txt
+awk 'NR<=3 {print NR,$2,$3}' examples/requests.txt
+awk 'NF==3' examples/requests.txt | wc -l
+awk '{print $3}' < examples/requests.txt | sort | uniq -c
+printf '%s\n' a:1 b:2 | awk -F: '{print $2,$1}'
+grep 404 examples/requests.txt | awk '{print NR,$NF}'
+```
+
+### Generate sequences
+
+```mash
+seq 5
+seq 10 -2 2
+seq -w 8 12 | head -3
+seq 0 5 40 | tail -3
+seq 100 | head -20 | tail -4 | wc -l
+seq 10 | awk 'NR>7 {print NR,$1}'
+```
 
 ### Inspect a file
 
@@ -163,23 +207,41 @@ printf '%s\n' a:b plain c:d | cut -s -d: -f2
 
 ## Native subset
 
-Mash supports 19 command names for noninteractive UTF-8 text, with
+Mash supports 24 command names for noninteractive UTF-8 text, with
 C-locale sorting and ASCII case folding. Use
 ordinary, backslash-escaped, single- or double-quoted literal words. Lists
-support `;`, `&&`, `||` and pipelines up to 64 commands, with the last
-command's status (no pipefail).
+support newlines, `;`, `&&`, `||`, comments, backslash-newline continuation
+and pipelines up to 64 commands. A pipeline returns its last command's
+status (no pipefail); prefix `!` negates that status. A single `< file`
+can feed the first stream reader. Output redirection, here-docs, descriptor
+duplication and expansions still require Bash.
+
+The CLI can also read a pipe from another program:
+
+```sh
+printf 'east:3\nwest:1\neast:4\n' | ./mash --native-only -c "cut -d: -f1 | sort | uniq -c"
+```
+
+Implicit stdin is limited to a single CLI pipeline, not a list such as
+`head -1; cat`. For `rg`, supply a file or an upstream stage explicitly;
+its automatic choice between stdin and recursive search stays in Bash.
+Embedded plans and the Jojo session bridge do not read implicit stdin.
 
 | Command | Fast path |
 | --- | --- |
 | `ls` | one directory, `-1`, `-a`, `-A`; one name per line |
 | `pwd`, `true`, `false` | no options |
+| `:` | no-op with literal arguments |
+| `test`, `[ … ]` | file checks `-e -f -d -s`, string length `-n -z`, string comparisons, signed decimal comparisons and negation |
+| `seq` | integer `[FIRST [STEP]] LAST`, including descending ranges and `-w`; up to 15 decimal digits |
+| `awk` | one projection or filter, whitespace or single ASCII separator via `-F`, fields, `NR`, `NF`, `$NF`, simple NR/NF comparisons |
 | `echo`, `printf` | single-line arguments; optional `echo -n`; printf format exactly `%s\n` |
 | `basename`, `dirname` | one name with optional suffix for basename; one or more paths for dirname |
 | `cat` | one file or pipeline pass-through, `-n` or `-b` for numbering |
 | `head`, `tail` | default 10, `-N`, `-nN` or `-n N`, file or pipe; also `tail -n +N` |
 | `sed` | single script, optional `-n` and `-e`, print, delete or literal substitution |
 | `cut` | `-f`, `-b`, `-c` with ranges, ASCII `-d` and `-s`; file or pipe |
-| `tr` | pipeline only; ASCII translations, ranges, selected classes, `-d` or `-s` |
+| `tr` | stream input; ASCII translations, ranges, selected classes, `-d` or `-s` |
 | `sort` | C-locale text order; `-r`, `-u`, or both. In-memory only |
 | `uniq` | adjacent runs, optionally `-c` (counts), `-d` (repeated) or `-u` (singletons) |
 | `grep`, `rg` | literal pattern, one file or pipe, `-Fivnx`, `-e PATTERN`, `-m N`, terminal `-c` or `-q` |
@@ -204,6 +266,10 @@ when these distinctions matter.
 ## Architecture and embedding
 
 `parser.mojo` produces literal command and pipeline nodes.
+File predicates run only on executed branches. For `seq`, leading head and
+tail windows are folded into an index interval before numbers are formatted.
+For example, `seq 1000000000 | tail -2` formats only two numbers. A following
+`wc -l` or `wc -w` can count that interval without generating rows.
 `compiler.mojo` lowers them to source, edit, filter, window and count operators.
 This is runtime plan compilation, not a machine-code JIT. `engine.mojo`
 borrows one getline buffer across stages and stops reading when a head or
@@ -248,7 +314,7 @@ statuses. This is an integration protocol, not an authority boundary.
 
 ## Checks and timing
 
-Tests also require Python 3, Bash, GNU coreutils, grep, sed and ripgrep.
+Tests also require Python 3, Bash, GNU coreutils, grep, sed, awk and ripgrep.
 
 ```sh
 pixi run test                       # build, Mojo units and CLI behavior
@@ -257,8 +323,8 @@ python3 tests.py -k readme          # cookbook only
 python3 bench.py --runs 20          # verify output before timing
 ```
 
-The six Mojo suites cover parsing, directory listings, sed, cut, tr and
-repeated plan execution. The CLI suite compares 500 seeded pipeline
+The nine Mojo suites cover parsing, directory listings, sed, cut, tr, awk,
+predicates, sequences and repeated plan execution. The CLI suite compares 500 seeded pipeline
 compositions plus the cookbook and targeted cases against Bash. It also
 checks unsupported syntax, no partial execution, session markers, quoting,
 UTF-8, long rows and missing final newlines. These are behavioral checks,
@@ -269,14 +335,16 @@ One shared Linux host, median wall time in ms, 20 pairs, including startup:
 
 | Expression | Bash | Mash |
 | --- | ---: | ---: |
-| `pwd && echo ok` | 2.917 | 1.383 |
-| `ls entries \| head -20 && pwd` | 5.762 | 1.779 |
-| `cat data \| grep -F needle \| head -20` | 5.989 | 1.529 |
-| `rg -F needle data \| wc -l` | 7.250 | 4.060 |
-| `sed -n '100,120p' data \| cut -d ' ' -f2 \| tr a-z A-Z \| uniq` | 7.176 | 1.412 |
-| `sed 's/needle/match/g' data \| grep -F match \| wc -l` | 11.524 | 5.671 |
-| `tail -n 20 data \| cut -d ' ' -f1` | 5.362 | 1.479 |
-| `cut -d ' ' -f2 data \| uniq \| wc -l` | 9.695 | 5.748 |
+| `pwd && echo ok` | 3.195 | 1.766 |
+| `ls entries \| head -20 && pwd` | 7.069 | 1.951 |
+| `cat data \| grep -F needle \| head -20` | 6.047 | 1.784 |
+| `rg -F needle data \| wc -l` | 7.596 | 3.564 |
+| `sed -n '100,120p' data \| cut -d ' ' -f2 \| tr a-z A-Z \| uniq` | 7.138 | 1.574 |
+| `sed 's/needle/match/g' data \| grep -F match \| wc -l` | 11.152 | 5.346 |
+| `tail -n 20 data \| cut -d ' ' -f1` | 5.666 | 1.568 |
+| `cut -d ' ' -f2 data \| uniq \| wc -l` | 9.933 | 4.045 |
+| `[ -s data ] && awk 'NR<=12 {print $2}' data \| sort -u` | 11.887 | 1.806 |
+| `seq 100000 \| tail -5 \| wc -l` | 7.682 | 1.816 |
 
 These are small synthetic command workloads (512 entries or 16,384
 text lines), not general shell, recursive search or end-to-end agent

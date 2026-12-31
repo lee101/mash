@@ -1,6 +1,7 @@
 from std.ffi import external_call
 from parser import parse, Pipeline
-from compiler import Plan, lower, HEAD, FILTER, COUNT, SED, CUT, TR, UNIQ, TAIL, SKIP, SORT, GROUP, NUMBER
+from compiler import Plan, lower, HEAD, FILTER, COUNT, SED, CUT, TR, UNIQ, TAIL, SKIP, SORT, GROUP, NUMBER, AWK
+from predicates import predicate
 from listing import listing
 from mojo_search import contains_bytes
 
@@ -133,6 +134,12 @@ def _line(mut plan: Plan, line: Span[UInt8, _], newline: Bool, start: Int = 0) r
                 if edited and (terminated or edited.byte_length() > 1):
                     _line(plan, edited.as_bytes()[:edited.byte_length() - 1], terminated, i + 1)
                 return
+        elif stage.op == AWK:
+            if stage.seen == stage.limit: plan.stop = True
+            var fields = plan.awk[stage.slot].apply(StringSlice(from_utf8=line), stage.seen)
+            if fields:
+                _line(plan, fields.as_bytes()[:fields.byte_length() - 1], True, i + 1)
+            return
         elif stage.op == CUT:
             ref cut = plan.cuts[stage.slot]
             if cut.fields and len(cut.runs) == 1:
@@ -225,14 +232,21 @@ def _seek_tail(f: Int, limit: Int) -> Bool:
 
 def _file(mut plan: Plan) raises:
     var mode = String("r\x00")
-    var path = plan.file + "\x00"
-    var f = external_call["fopen", Int](path.unsafe_ptr(), mode.unsafe_ptr())
+    var f: Int
+    if plan.stdin:
+        var fd = external_call["dup", Int32](Int32(0))
+        if fd < 0: raise Error("cannot duplicate stdin")
+        f = external_call["fdopen", Int](fd, mode.unsafe_ptr())
+        if not f: _ = external_call["close", Int32](fd)
+    else:
+        var path = plan.file + "\x00"
+        f = external_call["fopen", Int](path.unsafe_ptr(), mode.unsafe_ptr())
     if not f: raise Error("cannot open input")
     var buf = Int(0)
     var cap = Int(0)
     var invalid = False
     var start = 0
-    if not plan.stop and plan.stages and plan.stages[0].op == TAIL:
+    if not plan.stdin and not plan.stop and plan.stages and plan.stages[0].op == TAIL:
         if _seek_tail(f, plan.stages[0].limit): start = 1
     while not plan.stop:
         var n = external_call["getline", Int](Pointer(to=buf), Pointer(to=cap), f)
@@ -266,11 +280,38 @@ def _path_part(path: String, parent: Bool) -> String:
 
 
 def _generate(pipe: Pipeline, mut plan: Plan) raises:
-    if plan.file:
+    if plan.file or plan.stdin:
         _file(plan)
         return
     ref args = pipe.commands[0].args
-    if args[0] == "true" or args[0] == "false": return
+    if args[0] in ("true", "false", ":", "test", "["): return
+    if plan.sequence:
+        ref seq = plan.sequence.value()
+        # A sequence is random-access. Fold leading row windows before
+        # formatting integers, even for descending or padded ranges.
+        var lo = 0
+        var hi = seq.count
+        var start = 0
+        for stage in plan.stages:
+            if stage.op == HEAD:
+                hi = min(hi, lo + stage.limit)
+            elif stage.op == TAIL:
+                lo = max(lo, hi - stage.limit)
+            elif stage.op == SKIP:
+                lo = min(hi, lo + stage.limit - 1)
+            else:
+                break
+            start += 1
+        if start < len(plan.stages) and plan.stages[start].op == COUNT:
+            ref counter = plan.stages[start]
+            if counter.pattern != "-c":
+                counter.matched = hi - lo
+                return
+        for i in range(lo, hi):
+            if plan.stop: break
+            var row = seq.row(i)
+            _line(plan, row.as_bytes(), True, start)
+        return
     if args[0] == "basename" or args[0] == "dirname":
         if plan.stop: return
         var parent = args[0] == "dirname"
@@ -333,19 +374,23 @@ def execute(pipe: Pipeline, mut plan: Plan) -> Int:
         status = 1
     if status:
         var msg = String("mash: cannot read input\n")
+        if pipe.input_path: status = 1
         if plan.sort_overflow:
             msg = "mash: sort exceeds 64 MiB or 1000000 rows\n"
             status = 2
         _ = external_call["write", Int](Int(2), msg.unsafe_ptr(), msg.byte_length())
-    if pipe.commands[0].args[0] == "false":
+    ref source = pipe.commands[0].args
+    if source[0] == "false":
         status = 1
+    elif source[0] in ("test", "["):
+        status = Int(not predicate(source))
     plan.source_status = status
     if status and (len(pipe.commands) == 1 or plan.sort_overflow): return status
     if plan.stages:
         ref last = plan.stages[len(plan.stages) - 1]
         ref name = pipe.commands[len(pipe.commands) - 1].args[0]
         if last.op == COUNT:
-            if len(pipe.commands) == 1:
+            if len(pipe.commands) == 1 and not pipe.input_path and not plan.stdin:
                 print(last.matched, plan.file)
             else:
                 print(last.matched)
@@ -362,12 +407,16 @@ struct Program(Movable):
     var plans: List[Plan]
     var last_pipeline: Int
 
-    def __init__(out self, source: String) raises:
+    def __init__(out self, source: String, allow_stdin: Bool = False) raises:
         self.ast = parse(source)
         self.last_pipeline = 0
         self.plans = List[Plan]()
         for pipe in self.ast:
-            self.plans.append(lower(pipe))
+            var plan = lower(pipe)
+            # A buffered reader can consume bytes belonging to a later command.
+            if plan.stdin and (not allow_stdin or len(self.ast) != 1):
+                raise Error("implicit stdin requires a standalone CLI pipeline")
+            self.plans.append(plan^)
 
     def run(mut self) -> Int:
         var status = 0
@@ -391,6 +440,8 @@ struct Program(Movable):
                     plan.stop = True
             self.last_pipeline = i
             status = execute(self.ast[i], plan)
+            if self.ast[i].negate:
+                status = Int(status == 0)
         return status
 
     def pipeline_status(self) -> String:

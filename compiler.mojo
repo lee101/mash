@@ -5,6 +5,9 @@ from listing import supports_listing
 from sed_ops import SedOp
 from cut_ops import CutOp
 from tr_ops import TrOp
+from predicates import validate_predicate
+from sequence import Sequence
+from awk_ops import AwkOp
 
 comptime HEAD = 1
 comptime FILTER = 2
@@ -18,6 +21,7 @@ comptime SKIP = 9
 comptime SORT = 10
 comptime GROUP = 11
 comptime NUMBER = 12
+comptime AWK = 13
 
 
 struct Stage(Copyable, Movable):
@@ -68,12 +72,15 @@ struct Window(Copyable, Movable):
 
 struct Plan(Copyable, Movable):
     var file: String
+    var stdin: Bool
     var stages: List[Stage]
     var stop: Bool
     var source_status: Int
     var edits: List[SedOp]
     var cuts: List[CutOp]
     var translations: List[TrOp]
+    var awk: List[AwkOp]
+    var sequence: Optional[Sequence]
     var windows: List[Window]
     var output: List[UInt8]
     var needs_finish: Bool
@@ -81,12 +88,15 @@ struct Plan(Copyable, Movable):
 
     def __init__(out self):
         self.file = String()
+        self.stdin = False
         self.stages = List[Stage]()
         self.stop = False
         self.source_status = 0
         self.edits = List[SedOp]()
         self.cuts = List[CutOp]()
         self.translations = List[TrOp]()
+        self.awk = List[AwkOp]()
+        self.sequence = None
         self.windows = List[Window]()
         self.output = List[UInt8]()
         self.needs_finish = False
@@ -94,7 +104,11 @@ struct Plan(Copyable, Movable):
 
 
 def _operand(mut plan: Plan, args: List[String], i: Int, first: Bool) raises:
-    if not first and i == len(args):
+    if i == len(args):
+        if first:
+            # rg chooses stdin vs directory search based on descriptor type.
+            if args[0] == "rg": raise Error("implicit rg input requires Bash")
+            plan.stdin = True
         return
     if first and i + 1 == len(args) and args[i] and not args[i].startswith("-"):
         if not Path(args[i]).is_dir():
@@ -201,13 +215,45 @@ def _sort(mut plan: Plan, args: List[String], first: Bool) raises:
 
 def lower(pipe: Pipeline) raises -> Plan:
     var plan = Plan()
+    if pipe.input_path:
+        ref source = pipe.commands[0].args[0]
+        if source not in ("head", "tail", "cat", "wc", "grep", "rg", "cut", "tr", "uniq", "sort", "sed", "awk"):
+            raise Error("unsupported input redirection")
+        if Path(pipe.input_path).is_dir() or pipe.input_path.startswith("/dev/"):
+            raise Error("unsupported input path")
+        plan.file = pipe.input_path
     if len(pipe.commands) > 64:
         raise Error("pipeline too deep")
     for index in range(len(pipe.commands)):
         ref args = pipe.commands[index].args
         ref name = args[0]
-        var first = index == 0
-        if name == "head" or name == "tail":
+        # Redirected commands consume a stream, just like downstream stages.
+        var first = index == 0 and not pipe.input_path
+        if first and name in ("test", "["):
+            validate_predicate(args)
+        elif first and name == ":":
+            pass
+        elif first and name == "seq":
+            plan.sequence = Sequence(args)
+        elif name == "awk":
+            var opts = args.copy()
+            if first:
+                var script = 1
+                if len(args) > 1 and args[1].startswith("-F"):
+                    script = 3 if args[1] == "-F" else 2
+                if len(args) > script + 1:
+                    if "=" in args[len(args) - 1]: raise Error("awk assignment")
+                    _operand(plan, args, script + 1, True)
+                    _ = opts.pop()
+                else:
+                    plan.stdin = True
+            var stage = Stage(AWK)
+            stage.slot = len(plan.awk)
+            var op = AwkOp(opts)
+            stage.limit = op.last_input()
+            plan.awk.append(op^)
+            plan.stages.append(stage^)
+        elif name == "head" or name == "tail":
             var s = Stage(HEAD if name == "head" else TAIL)
             var i = 1
             if len(args) > 2 and args[1] == "-n":
@@ -234,14 +280,19 @@ def lower(pipe: Pipeline) raises -> Plan:
         elif name == "cut":
             var opts = args.copy()
             if first:
-                if len(args) < 3: raise Error("cut requires input")
-                _operand(plan, args, len(args) - 1, True)
-                _ = opts.pop()
+                try:
+                    _ = CutOp(args)
+                    plan.stdin = True
+                except:
+                    if len(args) < 3: raise Error("cut requires input")
+                    _operand(plan, args, len(args) - 1, True)
+                    _ = opts.pop()
             var stage = Stage(CUT)
             stage.slot = len(plan.cuts)
             plan.cuts.append(CutOp(opts))
             plan.stages.append(stage^)
-        elif name == "tr" and not first:
+        elif name == "tr":
+            if first: plan.stdin = True
             var stage = Stage(TR)
             stage.slot = len(plan.translations)
             plan.translations.append(TrOp(args))

@@ -9,4 +9,4 @@ mojo = "==1.1.0.dev2026081105"
 
 [tasks]
 build = "bash build.sh"
-test = { cmd = "mojo run test_parser.mojo && mojo run test_listing.mojo && mojo run test_sed.mojo && mojo run test_cut.mojo && mojo run test_tr.mojo && mojo run test_engine.mojo && python3 tests.py", depends-on = ["build"] }
+test = { cmd = "mojo run test_parser.mojo && mojo run test_listing.mojo && mojo run test_sed.mojo && mojo run test_cut.mojo && mojo run test_tr.mojo && mojo run test_predicates.mojo && mojo run test_sequence.mojo && mojo run test_awk.mojo && mojo run test_engine.mojo && python3 tests.py", depends-on = ["build"] }

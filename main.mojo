@@ -8,7 +8,7 @@ comptime Bytes = Pointer[UInt8, MutUntrackedOrigin]
 def dispatch(code: String, strict: Bool, explain: Bool) -> Int:
     var program: Program
     try:
-        program = Program(code)
+        program = Program(code, allow_stdin=True)
     except:
         if explain:
             print("bash")

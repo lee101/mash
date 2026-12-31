@@ -184,7 +184,7 @@ class ShellTests(unittest.TestCase):
         readme = (MASH.parent / "README.md").read_text(encoding="utf-8")
         blocks = re.findall(r"^```mash\n(.*?)^```$", readme, re.S | re.M)
         cases = [line for block in blocks for line in block.splitlines() if line.strip()]
-        self.assertGreaterEqual(len(set(cases)), 48)
+        self.assertGreaterEqual(len(set(cases)), 72)
         self.assertEqual(len(cases), len(set(cases)))
         self.check_cases(cases)
 
@@ -203,7 +203,7 @@ class ShellTests(unittest.TestCase):
             "echo once; rg 'a.*a' data",
             "echo once; cat data | sort -n | head -2",
             "echo once; ls entries/item-0?",
-            "echo once # rest is a comment",
+            "echo once # comment\nprintf '%d' 1",
             "echo once; echo $(pwd)",
             "echo 'one\ntwo' | head -1", "grep -c alpha data | cat",
             "sed 's/[a-z]/X/g' data", "sed -n '/^alpha/p' data",
@@ -221,6 +221,90 @@ class ShellTests(unittest.TestCase):
             command = "printf " + name[:size - 7] if size > 7 else "echo $0"
             self.check_cases([command], native=False)
 
+    def test_bash_lists(self):
+        self.check_cases([
+            "echo once # rest is a comment", "\n# prelude\n\necho one\necho two\n",
+            "cat data | # stage\n grep alpha |\n wc -l", "echo hello\\\nworld",
+            "echo foo \\\n  bar", "false ||\n# note\n echo recovered",
+            "true &&\n echo yes; # after semicolon\n : ignored",
+            "! true", "! ! true", "! false && echo yes", "! cat data | grep absent",
+            "! true | grep absent && echo ok", "echo '!' && echo a#b",
+            "false && echo no || :; echo yes", ": && echo ready",
+        ])
+
+    def test_predicates(self):
+        self.check_cases([
+            "test", "test ''", "test word", "[ ]", "[ ! -e missing ]",
+            "test -e data && test -f rows", "test -d entries && echo exists",
+            "[ -s empty ] || echo empty", "[ ! -s data ]", "[ -d data ]",
+            "[ -n 'a b' ] && [ -z '' ]", "test -z '' && echo ok",
+            "[ abc = abc ]", "[ a != b ]", "test 003 -eq +3",
+            "test -1 -lt 2 && [ 5 -gt 4 ]", "test 2 -le 2 && test 4 -ge 3",
+            "test 5 -ne 5 || echo equal", "test a '<' b", "! [ -f absent ]",
+            "[ -f 'no newline' ] && cat 'no newline' | wc -c",
+        ])
+
+    def test_stream_input(self):
+        self.check_cases([
+            "wc -l < data", "wc -c <'no newline'", "< data wc -w", "cat<data",
+            "head -2 < data", "tail -2 < rows | cut -d: -f1",
+            "sort -u <rows", "grep -n alpha <data", "rg -F 'x.y' <data",
+            "cat -n <rows | tail -1", "tr a-z A-Z < data | wc -c",
+            "sed -n '1,3p' <data", "cut -d : -f2 <rows | uniq",
+            "uniq -c < rows", "awk '{print NR,$1}' < data",
+        ])
+
+    def test_cli_stdin(self):
+        payload = b"one:1\nthree:3\none:1\ntwo:2\n" + b"x" * 70000 + b"\nlast:4"
+        for expr in [
+            "cat", "cat -n | head -2", "wc -l", "wc -c", "tail -2",
+            "sort | uniq -c", "tr a-z A-Z | grep ONE", "sed 's/:/ /g'",
+            "cut -d : -f 2", "awk -F: 'NF>1 {print NR,$2}'", "awk '{print NR,$1}'",
+            "grep -q missing", "grep -n one | wc -l", "head -0",
+        ]:
+            with self.subTest(expr=expr):
+                def invoke(*args):
+                    p = subprocess.run([*args, "-c", expr], input=payload,
+                                       cwd=self.cwd, env=self.env, capture_output=True, timeout=5)
+                    return p.returncode, p.stdout, p.stderr
+                self.assertEqual(invoke(MASH, "--native-only"), invoke("bash", "--noprofile", "--norc"))
+
+    def test_series_and_awk(self):
+        self.check_cases([
+            "seq 5", "seq 0", "seq -3 2", "seq -w 8 11", "seq -w -3 3",
+            "seq 10 -2 1", "seq -w 01 2 10 | tail -3",
+            "seq 1000000000 | head -3", "seq 8 | sort -r | head -4",
+            "awk '{print $1,$NF}' data", "awk -F: '{print NF,$2}' rows",
+            "awk -F : 'NF>=2 {print NR,$1,$NF}' rows", "awk 'NF' data",
+            "cat data | awk 'NR>2 {print $0}' | head -2",
+            "seq 3 | awk '{print NR,$1}'", "awk 'NF==0' data",
+            "awk '{print $9}' rows", "awk '{print NR,NF}' 'no newline'",
+            "seq 30 | head -18 | tail -5 | awk 'NR<=3 {print NR,$1}'",
+            "seq 30 | tail -n +7 | head -5 | wc -l", "seq 30 | tail -n +42 | wc -w",
+            "seq 30 | head -n 0 | wc -w", "seq 30 | tail -n 4 | wc -c",
+            "seq -w -20 3 10 | tail -3 | head -2", "seq 10 | awk 'NR<1'",
+        ])
+
+    def test_large_series_windows(self):
+        for expr, expected in [
+            ("seq 1000000000 | tail -2", b"999999999\n1000000000\n"),
+            ("seq 1000000000 | wc -l", b"1000000000\n"),
+            ("seq 1000000000 | awk 'NR==3 {print $1}'", b"3\n"),
+        ]:
+            got = self.shell(MASH, "--native-only", "-c", expr)
+            self.assertEqual((got.returncode, got.stdout), (0, expected))
+
+    def test_unsupported_shell_shapes(self):
+        for expr in [
+            "test -r data", "[ 1 -eq nope ]", "[ -f missing", "[[ -s data ]]",
+            "test x -o y", "seq 0.5 2", "seq -s, 4", "awk '{print $1+1}' data",
+            "awk 'BEGIN {print 1}'", "cat <data <rows", "cat <<EOF\nhello\nEOF",
+            "cat data | grep hello <rows", "cat <&0", "ls > file", "echo ok &&\n# missing",
+        ]:
+            with self.subTest(expr=expr):
+                got = self.shell(MASH, "--native-only", "-c", "echo prefix; " + expr)
+                self.assertEqual((got.returncode, got.stdout), (125, b""))
+
     def test_composed_text_stages(self):
         (self.cwd / "fixture").write_bytes(b"one:1\none:1\ntwo:2\nabc\n\n\n:abc:x\nfinal")
         rng = random.Random(26)
@@ -231,6 +315,7 @@ class ShellTests(unittest.TestCase):
             "sed s/final//", "grep -Fv one", "grep -n a",
             "sort", "sort -ur", "uniq -d", "uniq -c", "uniq -u",
             "grep -x abc", "sed -n /abc/p",
+            "awk 'NF'", "awk 'NR<=3 {print NR,$1}'", "awk -F: '{print $NF}'",
         ]
         cases = []
         for _ in range(500):
@@ -263,6 +348,10 @@ class ShellTests(unittest.TestCase):
             ("false | grep absent && echo skipped", 1, b"", "1 1"),
             ("cat 'no newline'", 0, b"first\nsecond", "0"),
             ("echo must-not-run; printf test", 125, b"", ""),
+            ("! grep absent data", 0, b"", "1"),
+            ("[ -e missing ] || seq 3 | wc -l", 0, b"3\n", "0 0"),
+            ("cat | head -1", 125, b"", ""),
+            ("wc -l < rows", 0, b"6\n", "0"),
         ]:
             with self.subTest(command=command):
                 env = dict(self.env, MASH_PIPE_MARKER="__PIPE__", MASH_EXPRESSION=command)

@@ -19,6 +19,8 @@ CASES = (
     "sed 's/needle/match/g' data | grep -F match | wc -l",
     "tail -n 20 data | cut -d ' ' -f1",
     "cut -d ' ' -f2 data | uniq | wc -l",
+    "[ -s data ] && awk 'NR<=12 {print $2}' data | sort -u",
+    "seq 100000 | tail -5 | wc -l",
 )
 
 
