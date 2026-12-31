@@ -59,6 +59,7 @@ struct Plan(Copyable, Movable):
     var file: String
     var stages: List[Stage]
     var stop: Bool
+    var source_status: Int
     var edits: List[SedOp]
     var cuts: List[CutOp]
     var translations: List[TrOp]
@@ -69,6 +70,7 @@ struct Plan(Copyable, Movable):
         self.file = String()
         self.stages = List[Stage]()
         self.stop = False
+        self.source_status = 0
         self.edits = List[SedOp]()
         self.cuts = List[CutOp]()
         self.translations = List[TrOp]()

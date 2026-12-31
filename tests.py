@@ -195,6 +195,23 @@ class ShellTests(unittest.TestCase):
         self.assertEqual((got.returncode, got.stdout), (0, b"once\n"))
         self.assertEqual(marker.read_bytes(), b"changed\n")
 
+    def test_session_protocol(self):
+        for command, code, output, statuses in [
+            ("grep missing data | cat | wc -l", 0, b"0\n", "1 0 0"),
+            ("cat data | grep missing | rg alpha", 1, b"", "0 1 1"),
+            ("false | cat && false || echo ok", 0, b"ok\n", "0"),
+            ("false | grep absent && echo skipped", 1, b"", "1 1"),
+            ("cat 'no newline'", 0, b"first\nsecond", "0"),
+            ("echo must-not-run; printf test", 125, b"", ""),
+        ]:
+            with self.subTest(command=command):
+                env = dict(self.env, MASH_PIPE_MARKER="__PIPE__", MASH_EXPRESSION=command)
+                proc = subprocess.run([MASH, "--session-v1"], env=env, cwd=self.cwd,
+                                      capture_output=True, timeout=5)
+                trailer = f"\n__PIPE__{statuses}__PIPE__\n".encode() if statuses else b""
+                self.assertEqual((proc.returncode, proc.stdout, proc.stderr),
+                                 (code, output + trailer, b""))
+
 
 if __name__ == "__main__":
     unittest.main()

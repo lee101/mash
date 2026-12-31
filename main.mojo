@@ -1,4 +1,5 @@
 from std.ffi import external_call
+from std.os import getenv
 from engine import Program
 
 comptime Bytes = Pointer[UInt8, MutUntrackedOrigin]
@@ -26,7 +27,25 @@ def dispatch(code: String, strict: Bool, explain: Bool) -> Int:
     return program.run()
 
 
+def session() -> Int:
+    # The parent shell retains sole control of fallback. Never launch another
+    # shell here: it would lose the caller's functions and session state.
+    var marker = getenv("MASH_PIPE_MARKER")
+    if not marker or marker.find("\n") >= 0: return 125
+    var program: Program
+    try:
+        program = Program(getenv("MASH_EXPRESSION"))
+    except:
+        return 125
+    var status = program.run()
+    print("\n", marker, program.pipeline_status(), marker, sep="")
+    return status
+
+
 def cli(args: List[String]):
+    if len(args) == 2 and args[1] == "--session-v1":
+        external_call["exit", NoneType](Int32(session()))
+        return
     var strict = len(args) == 4 and args[1] == "--native-only"
     var explain = len(args) == 4 and args[1] == "--explain"
     if (len(args) == 3 or strict or explain) and args[len(args) - 2] == "-c":

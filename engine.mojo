@@ -237,6 +237,7 @@ def execute(pipe: Pipeline, mut plan: Plan) -> Int:
         _ = external_call["write", Int](Int(2), msg.unsafe_ptr(), msg.byte_length())
     if pipe.commands[0].args[0] == "false":
         status = 1
+    plan.source_status = status
     if len(pipe.commands) == 1 and status: return status
     if plan.stages:
         ref last = plan.stages[len(plan.stages) - 1]
@@ -254,9 +255,11 @@ struct Program(Movable):
     """A reusable serial plan. Construction and execution never invoke Bash."""
     var ast: List[Pipeline]
     var plans: List[Plan]
+    var last_pipeline: Int
 
     def __init__(out self, source: String) raises:
         self.ast = parse(source)
+        self.last_pipeline = 0
         self.plans = List[Plan]()
         for pipe in self.ast:
             self.plans.append(lower(pipe))
@@ -277,5 +280,24 @@ struct Program(Movable):
                 stage.matched = 0
                 if stage.limit == 0:
                     plan.stop = True
+            self.last_pipeline = i
             status = execute(self.ast[i], plan)
         return status
+
+    def pipeline_status(self) -> String:
+        """Statuses for the last pipeline actually run, including elided cats."""
+        ref plan = self.plans[self.last_pipeline]
+        ref commands = self.ast[self.last_pipeline].commands
+        var result = String()
+        var cursor = 0
+        for i in range(len(commands)):
+            ref name = commands[i].args[0]
+            var code = plan.source_status if i == 0 else 0
+            if name == "grep" or name == "rg":
+                while plan.stages[cursor].op != FILTER:
+                    cursor += 1
+                if not code: code = Int(plan.stages[cursor].matched == 0)
+                cursor += 1
+            if i: result += " "
+            result += String(code)
+        return result^

@@ -99,6 +99,19 @@ Construction raises on unsupported input. The library never executes Bash.
 A plan is mutable: run it serially, with stable working directory and input
 types. Output goes to the process's stdout.
 
+### Jojo session bridge
+
+The [Jojo branch](https://github.com/lee101/hermes-agent/tree/jojo) can call
+`mash --session-v1` inside its local foreground wrapper. The parent passes
+`MASH_EXPRESSION` and a single-line `MASH_PIPE_MARKER` in the child environment,
+not argv. This mode **never invokes Bash**. A planning miss returns 125 with
+no output so the parent can evaluate the original command in its own shell.
+After execution, stdout ends with LF, the marker, space-separated native
+statuses for the last pipeline run, the marker again and LF. A nonzero
+command status is not a request to replay the command. As there are no OS
+pipes between native stages, early termination does not synthesize SIGPIPE
+statuses. This is an integration protocol, not an authority boundary.
+
 ## Checks and timing
 
 `pixi run test` runs the Mojo parser, listing, text operators and plan-reuse checks plus
