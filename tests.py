@@ -167,6 +167,40 @@ class ShellTests(unittest.TestCase):
             "printf '%s\\n' -n x | grep -e -n",
         ])
 
+    def test_block_counts(self):
+        # Saturate SIMD lanes, then cross both vector and fread boundaries.
+        for payload in [
+            b"\n" * 131073,
+            b"x" * 65535 + b"yz " + b"w" * 65536,
+            b" \t\n\r\v\f" * 11000 + b"one\vtwo\fthree",
+            b"a " * 65536,
+            b"x" * 65535 + "é tea ☕\n".encode(),
+            bytes(range(256)) * 513,
+        ]:
+            (self.cwd / "blocks").write_bytes(payload)
+            self.check_cases(["wc -l blocks", "wc -w < blocks", "cat blocks | wc -c",
+                              "head -200000 blocks | wc -w"])
+
+    def test_heap_windows(self):
+        rng = random.Random(42)
+        items = ["", "a", "a", "z", "c", "cc", "C", "é", "aaa", "item 10"]
+        rows = rng.choices(items, k=503)
+        for n in (15, 16, 17, 31, 32, 33, 63, 64, 65):
+            rows[n] = "é" + "a" * n
+            rows[-n] = "a" * n + "é"
+        (self.cwd / "unsorted").write_text("\n".join(rows), encoding="utf-8")
+        self.check_cases([
+            f"sort {flags} unsorted | {end} -{k}"
+            for flags in ("", "-r", "-u", "-ur")
+            for end in ("head", "tail")
+            for k in (0, 1, 3, 32, 503, 600)
+        ] + [
+            "sort -r unsorted | tail -7 | head -2",
+            "sort unsorted | head -70 | sort -r | tail -5",
+            "sort unsorted | head -20 | uniq -c",
+            "cat unsorted | sort -r | tail -3 | wc -c",
+        ])
+
     def test_paths_and_numbering(self):
         self.check_cases([
             "basename docs/main.mojo .mojo", "basename main main", "basename ''",

@@ -1,8 +1,27 @@
 from std.testing import assert_equal, assert_raises
 from engine import Program
+from counts import count_block, scalar_words
+
+
+def test_counts() raises:
+    var data = List[UInt8](length=32771, fill=10)
+    var previous = UInt8(32)
+    assert_equal(count_block[False](data[:], previous), len(data))
+    for i in range(len(data)):
+        if i % 3 != 0: data[i] = 97
+    for split in range(130):
+        previous = 32
+        var first = count_block[True](data[:split], previous)
+        assert_equal(first + count_block[True](data[split:], previous), 10924)
+    for i in range(256):
+        data[i] = UInt8(i)
+    var state = UInt8(32)
+    previous = 32
+    assert_equal(count_block[True](data[:], previous), scalar_words(data[:], state))
 
 
 def main() raises:
+    test_counts()
     with assert_raises():
         _ = Program("echo should-not-run; sort -n data")
     with assert_raises():

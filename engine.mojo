@@ -2,7 +2,8 @@ from std.ffi import external_call
 from parser import parse, Pipeline
 from compiler import Plan, lower, HEAD, FILTER, COUNT, SED, CUT, TR, UNIQ, TAIL, SKIP, SORT, GROUP, NUMBER, AWK
 from predicates import predicate
-from listing import listing
+from listing import listing, preferred, sift_down
+from counts import count_stream, scalar_words
 from mojo_search import contains_bytes
 
 comptime Bytes = Pointer[UInt8, MutUntrackedOrigin]
@@ -25,14 +26,26 @@ def _emit(mut buffer: List[UInt8], line: Span[UInt8, _], newline: Bool) raises:
     if newline: buffer.append(10)
 
 
+@always_inline
+def _ascii(line: Span[UInt8, _]) -> Bool:
+    # An overlapping final load avoids scalar tails on typical short rows.
+    comptime W = 16
+    if len(line) < W:
+        for b in line:
+            if b >= 128: return False
+        return True
+    var p = line.unsafe_ptr()
+    var bits = p.unsafe_load[width=W](len(line) - W)
+    var i = 0
+    while i < len(line) - W:
+        bits |= p.unsafe_load[width=W](i)
+        i += W
+    return not bits.gt(127).reduce_or()
+
+
 def _words(line: Span[UInt8, _]) -> Int:
-    var count = 0
-    var inside = False
-    for b in line:
-        var space = b == 32 or (b >= 9 and b <= 13)
-        count += Int(not inside and not space)
-        inside = not space
-    return count
+    var previous = UInt8(32)
+    return scalar_words(line, previous)
 
 
 def _padded(value: Int, width: Int) -> String:
@@ -102,10 +115,20 @@ def _line(mut plan: Plan, line: Span[UInt8, _], newline: Bool, start: Int = 0) r
         elif stage.op == SORT:
             ref window = plan.windows[stage.slot]
             window.size += len(line)
-            if window.size > 64 * 1024 * 1024 or len(window.rows) >= 1000000:
+            if window.size > 64 * 1024 * 1024 or stage.seen > 1000000:
                 plan.sort_overflow = True
                 raise Error("sort input exceeds in-memory limit")
-            window.rows.append(String(StringSlice(from_utf8=line)))
+            var row = StringSlice(unsafe_from_utf8=line) if _ascii(line) else StringSlice(from_utf8=line)
+            var k = stage.limit
+            if k > 0 and len(window.rows) == k:
+                if preferred(row, window.rows[0], window.largest):
+                    window.rows[0] = String(row)
+                    sift_down(window.rows, 0, k, window.largest)
+            else:
+                window.rows.append(String(row))
+                if k > 0 and len(window.rows) == k:
+                    for j in range(k // 2):
+                        sift_down(window.rows, k // 2 - j - 1, k, window.largest)
             return
         elif stage.op == TAIL:
             ref window = plan.windows[stage.slot]
@@ -242,6 +265,12 @@ def _file(mut plan: Plan) raises:
         var path = plan.file + "\x00"
         f = external_call["fopen", Int](path.unsafe_ptr(), mode.unsafe_ptr())
     if not f: raise Error("cannot open input")
+    if len(plan.stages) == 1 and plan.stages[0].op == COUNT:
+        plan.stages[0].matched = count_stream(f, plan.stages[0].pattern)
+        var read_error = external_call["ferror", Int32](f)
+        _ = external_call["fclose", Int32](f)
+        if read_error != 0: raise Error("read failed")
+        return
     var buf = Int(0)
     var cap = Int(0)
     var invalid = False

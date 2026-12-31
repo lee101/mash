@@ -245,7 +245,7 @@ Embedded plans and the Jojo session bridge do not read implicit stdin.
 | `sort` | C-locale text order; `-r`, `-u`, or both. In-memory only |
 | `uniq` | adjacent runs, optionally `-c` (counts), `-d` (repeated) or `-u` (singletons) |
 | `grep`, `rg` | literal pattern, one file or pipe, `-Fivnx`, `-e PATTERN`, `-m N`, terminal `-c` or `-q` |
-| `wc` | one file or final pipeline stage; one of `-l` (LF), `-w` (C whitespace) or `-c` (bytes) |
+| `wc` | one file or final pipeline stage; one of `-l` (LF), `-w` (GNU C locale: printable non-space bytes start words) or `-c` (bytes) |
 
 Examples: `sed -n '10,20p'`, `sed '1d'`, `sed '/debug/!d'`,
 `sed 's#old#new#g'`, `cut -d: -f1,3-`, `tr '[:lower:]' '[:upper:]'`.
@@ -275,12 +275,19 @@ This is runtime plan compilation, not a machine-code JIT. `engine.mojo`
 borrows one getline buffer across stages and stops reading when a head or
 match limit is satisfied. Directory names are materialized; for short
 `ls | head` pipelines a bounded max-heap reduces sorting work.
+Direct file and stdin counts (including plain `cat file | wc -w`) bypass
+line splitting. Mash reads 64 KiB blocks, adds byte lengths directly for
+`-c`, and uses SIMD for newlines and ASCII word starts. Blocks containing
+non-ASCII or non-whitespace control bytes use scalar word counting.
 Sed skips unmatched substitutions and stops early on bounded quiet print
 ranges. Contiguous cut fields borrow the line buffer. ASCII case conversion
 uses SIMD. Tail scans seekable files backward in 16 KiB blocks and retains
 at most N rows for intermediate streams. Long lines and large N still cost
-memory. Sort materializes rows and returns an error above 64 MiB of row
-payload or 1,000,000 rows per sort. These limits don't include allocation
+memory. For `sort | head -K` and `sort | tail -K`, including reverse sorts,
+a heap retains at most K rows and only those rows are sorted at the end.
+Other sorts (including `-u`) materialize all rows. Both paths count the
+entire sort input toward the 64 MiB row payload and 1,000,000 row limits
+and return an error if either is exceeded. These limits don't include allocation
 overhead. Use GNU sort directly for larger inputs. Output batches up to
 64 KiB, so this is not a line-buffered monitor.
 The vendored MIT [mash-search](https://github.com/lee101/mash-search)
@@ -321,6 +328,7 @@ pixi run test                       # build, Mojo units and CLI behavior
 python3 tests.py -v                 # CLI only, after building
 python3 tests.py -k readme          # cookbook only
 python3 bench.py --runs 20          # verify output before timing
+python3 bench.py --runs 21 --baseline /path/to/previous/mash
 ```
 
 The nine Mojo suites cover parsing, directory listings, sed, cut, tr, awk,
@@ -331,21 +339,37 @@ UTF-8, long rows and missing final newlines. These are behavioral checks,
 not a line-coverage percentage or a guarantee of Bash compatibility.
 The benchmark alternates fresh process launches with warm filesystem caches.
 
-One shared Linux host, median wall time in ms, 20 pairs, including startup:
+One shared Linux host, median wall time in ms, 21 runs per command,
+including startup. Previous Mash is `fca0a2e`. The last column divides
+previous time by current time; below 1x means slower.
 
-| Expression | Bash | Mash |
-| --- | ---: | ---: |
-| `pwd && echo ok` | 3.195 | 1.766 |
-| `ls entries \| head -20 && pwd` | 7.069 | 1.951 |
-| `cat data \| grep -F needle \| head -20` | 6.047 | 1.784 |
-| `rg -F needle data \| wc -l` | 7.596 | 3.564 |
-| `sed -n '100,120p' data \| cut -d ' ' -f2 \| tr a-z A-Z \| uniq` | 7.138 | 1.574 |
-| `sed 's/needle/match/g' data \| grep -F match \| wc -l` | 11.152 | 5.346 |
-| `tail -n 20 data \| cut -d ' ' -f1` | 5.666 | 1.568 |
-| `cut -d ' ' -f2 data \| uniq \| wc -l` | 9.933 | 4.045 |
-| `[ -s data ] && awk 'NR<=12 {print $2}' data \| sort -u` | 11.887 | 1.806 |
-| `seq 100000 \| tail -5 \| wc -l` | 7.682 | 1.816 |
+| Expression | Bash | Previous Mash | Mash | vs previous |
+| --- | ---: | ---: | ---: | ---: |
+| `pwd && echo ok` | 2.992 | 1.272 | 1.443 | 0.88x |
+| `ls entries \| head -20 && pwd` | 6.237 | 1.920 | 2.030 | 0.95x |
+| `cat data \| grep -F needle \| head -20` | 5.807 | 1.349 | 1.419 | 0.95x |
+| `rg -F needle data \| wc -l` | 8.356 | 3.831 | 3.780 | 1.01x |
+| `sed -n '100,120p' data \| cut -d ' ' -f2 \| tr a-z A-Z \| uniq` | 7.134 | 1.714 | 1.637 | 1.05x |
+| `sed 's/needle/match/g' data \| grep -F match \| wc -l` | 10.649 | 5.092 | 5.133 | 0.99x |
+| `tail -n 20 data \| cut -d ' ' -f1` | 5.457 | 1.487 | 1.504 | 0.99x |
+| `cut -d ' ' -f2 data \| uniq \| wc -l` | 9.803 | 4.149 | 4.341 | 0.96x |
+| `[ -s data ] && awk 'NR<=12 {print $2}' data \| sort -u` | 11.186 | 1.760 | 1.797 | 0.98x |
+| `seq 100000 \| tail -5 \| wc -l` | 6.092 | 1.320 | 1.378 | 0.96x |
+| `wc -l data` | 5.480 | 3.067 | 2.122 | 1.45x |
+| `cat data \| wc -w` | 39.115 | 5.179 | 2.302 | 2.25x |
+| `cat data \| wc -c` | 7.216 | 3.010 | 1.948 | 1.54x |
+| `sort data \| head -10` | 10.362 | 13.009 | 3.299 | 3.94x |
+| `sort -r data \| head -10` | 10.840 | 13.008 | 6.818 | 1.91x |
+| `sort data \| tail -10` | 10.148 | 19.208 | 6.604 | 2.91x |
 
-These are small synthetic command workloads (512 entries or 16,384
-text lines), not general shell, recursive search or end-to-end agent
-speedups. Bash fallback adds overhead compared with invoking Bash directly.
+The table uses 512 directory entries or 16,384 text lines with ascending
+keys. Some short commands were slower than the previous build.
+
+In a separate memory check, `sort data | head -10` on 250,000 rows with
+random keys used 1,152 KiB peak RSS versus 26,112 KiB previously (median
+of three native launches under GNU time, output checked against Bash).
+Each 64-byte row was a 16-digit hex key from Python `Random(101).getrandbits(64)`,
+a space, 46 dots and LF.
+
+These synthetic results aren't general shell, recursive search or end-to-end
+agent speedups. Bash fallback adds overhead compared with invoking Bash directly.

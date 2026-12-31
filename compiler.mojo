@@ -58,6 +58,7 @@ struct Window(Copyable, Movable):
     var next: Int
     var terminated: Bool
     var reverse: Bool
+    var largest: Bool
     var unique: Bool
     var size: Int
 
@@ -66,6 +67,7 @@ struct Window(Copyable, Movable):
         self.next = 0
         self.terminated = True
         self.reverse = False
+        self.largest = False
         self.unique = False
         self.size = 0
 
@@ -349,4 +351,14 @@ def lower(pipe: Pipeline) raises -> Plan:
             pass
         else:
             raise Error("external command")
+    # An immediately following row window needs only one end of a sort.
+    # Unique sorts must deduplicate before applying limits.
+    for i in range(len(plan.stages) - 1):
+        if plan.stages[i].op != SORT: continue
+        ref window = plan.windows[plan.stages[i].slot]
+        if window.unique: continue
+        var op = plan.stages[i + 1].op
+        if op == HEAD or op == TAIL:
+            plan.stages[i].limit = plan.stages[i + 1].limit
+            window.largest = window.reverse != (op == TAIL)
     return plan^
