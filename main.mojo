@@ -13,10 +13,12 @@ def dispatch(code: String, strict: Bool, explain: Bool) -> Int:
             print("bash")
             return 0
         if strict: return 125
-        var sh = String("/bin/bash")
-        var name = String("bash")
-        var flag = String("-c")
-        _ = external_call["execl", Int32](sh.unsafe_ptr(), name.unsafe_ptr(), flag.unsafe_ptr(), code.unsafe_ptr(), Int(0))
+        # Mojo strings are length-delimited, including at the inline capacity.
+        var sh = String("/bin/bash\x00")
+        var name = String("bash\x00")
+        var flag = String("-c\x00")
+        var command = code + "\x00"
+        _ = external_call["execl", Int32](sh.unsafe_ptr(), name.unsafe_ptr(), flag.unsafe_ptr(), command.unsafe_ptr(), Int(0))
         return 127
     if explain:
         print("native")

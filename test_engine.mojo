@@ -8,9 +8,12 @@ def main() raises:
     var plan = Program("echo word | head -1 | grep -q word && true")
     var miss = Program("echo test | grep -q missing")
     var none = Program("echo data | head -0 | grep -q data")
+    var edits = Program("echo x:y | cut -d: -f2 | tr y z | sed s/z/a/ | uniq | tail -2 | grep -q a")
     for _ in range(100):
         assert_equal(plan.run(), 0)
         assert_equal(plan.plans[0].stages[0].seen, 1)
         assert_equal(plan.plans[0].stages[1].matched, 1)
         assert_equal(miss.run(), 1)
         assert_equal(none.run(), 1)
+        assert_equal(edits.run(), 0)
+        assert_equal(edits.plans[0].stages[5].seen, 1)

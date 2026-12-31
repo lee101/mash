@@ -15,6 +15,10 @@ CASES = (
     "ls entries | head -20 && pwd",
     "cat data | grep -F needle | head -20",
     "rg -F needle data | wc -l",
+    "sed -n '100,120p' data | cut -d ' ' -f2 | tr a-z A-Z | uniq",
+    "sed 's/needle/match/g' data | grep -F match | wc -l",
+    "tail -n 20 data | cut -d ' ' -f1",
+    "cut -d ' ' -f2 data | uniq | wc -l",
 )
 
 

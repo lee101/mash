@@ -10,6 +10,7 @@ pixi run build
 ./mash -c 'ls -A | head -n 20 && pwd && rg -n Program engine.mojo'
 ./mash --explain -c 'cat parser.mojo | grep -F Error | wc -l'  # native
 ./mash --native-only -c 'rg -q Plan compiler.mojo && echo found'
+./mash --native-only -c "sed -n '1,20p' engine.mojo | cut -d ' ' -f1 | tr a-z A-Z | uniq"
 ./mash --explain -c 'echo "$HOME"'                            # bash
 ```
 
@@ -45,9 +46,21 @@ command's status (no pipefail).
 | `ls` | one directory, `-1`, `-a`, `-A`; one name per line |
 | `pwd`, `true`, `false`, `echo` | no options; single-line echo arguments |
 | `cat` | one file or pipeline pass-through |
-| `head` | default 10, `-N` or `-n N`, file or pipe |
+| `head`, `tail` | default 10, `-N`, `-nN` or `-n N`, file or pipe; also `tail -n +N` |
+| `sed` | single script, optional `-n` and `-e`, print, delete or literal substitution |
+| `cut` | `-f`, `-b`, `-c` with ranges, ASCII `-d` and `-s`; file or pipe |
+| `tr` | pipeline only; ASCII translations, ranges, selected classes, `-d` or `-s` |
+| `uniq` | adjacent identical lines, no options |
 | `grep`, `rg` | literal pattern, one file or pipe, `-Fivn`, `-m N`, terminal `-c` or `-q` |
-| `wc -l` | final pipeline stage; counts newline bytes |
+| `wc` | final pipeline stage; one of `-l` (LF), `-w` (C whitespace) or `-c` (bytes) |
+
+Examples: `sed -n '10,20p'`, `sed '1d'`, `sed '/debug/!d'`,
+`sed 's#old#new#g'`, `cut -d: -f1,3-`, `tr '[:lower:]' '[:upper:]'`.
+Sed addresses can be a positive line number, numeric range (including
+`N,$`), or a literal search between slashes. Negation is supported.
+Regular expressions, replacement backreferences, in-place editing and
+multiple scripts require Bash. Translation cannot alter LF. Byte cuts
+must leave valid UTF-8; splitting a code point can cause a runtime error.
 
 Use `head -20`, not `head 20`: Bash treats 20 as a filename.
 Expansions, redirection, regex, recursive directory search and general
@@ -60,11 +73,16 @@ when these distinctions matter.
 ## Architecture and embedding
 
 `parser.mojo` produces literal command and pipeline nodes.
-`compiler.mojo` lowers them to source, filter, limit and count operators.
+`compiler.mojo` lowers them to source, edit, filter, window and count operators.
 This is runtime plan compilation, not a machine-code JIT. `engine.mojo`
 borrows one getline buffer across stages and stops reading when a head or
 match limit is satisfied. Directory names are materialized; for short
 `ls | head` pipelines a bounded max-heap reduces sorting work.
+Sed skips unmatched substitutions and stops early on bounded quiet print
+ranges. Contiguous cut fields borrow the line buffer. ASCII case conversion
+uses SIMD. Tail scans seekable files backward in 16 KiB blocks and retains
+at most N rows for intermediate streams. Long lines and large N still cost
+memory. Output batches up to 64 KiB, so this is not a line-buffered monitor.
 The vendored MIT [mash-search](https://github.com/lee101/mash-search)
 matcher probes first and last bytes of candidate starts in SIMD batches.
 
@@ -83,7 +101,7 @@ types. Output goes to the process's stdout.
 
 ## Checks and timing
 
-`pixi run test` runs the Mojo parser, listing and plan-reuse checks plus
+`pixi run test` runs the Mojo parser, listing, text operators and plan-reuse checks plus
 `python3 tests.py` for differential checks against Bash, GNU tools and
 ripgrep. Run `python3 bench.py --runs 20` after building. It checks output
 parity and alternates fresh process launches with warm filesystem caches.
@@ -92,10 +110,14 @@ One shared Linux host, median wall time in ms, 20 pairs, including startup:
 
 | Expression | Bash | Mash |
 | --- | ---: | ---: |
-| `pwd && echo ok` | 2.672 | 1.281 |
-| `ls entries \| head -20 && pwd` | 5.420 | 1.640 |
-| `cat data \| grep -F needle \| head -20` | 6.500 | 1.639 |
-| `rg -F needle data \| wc -l` | 7.545 | 3.555 |
+| `pwd && echo ok` | 2.993 | 1.574 |
+| `ls entries \| head -20 && pwd` | 6.299 | 1.954 |
+| `cat data \| grep -F needle \| head -20` | 6.212 | 1.707 |
+| `rg -F needle data \| wc -l` | 8.599 | 3.734 |
+| `sed -n '100,120p' data \| cut -d ' ' -f2 \| tr a-z A-Z \| uniq` | 6.982 | 1.553 |
+| `sed 's/needle/match/g' data \| grep -F match \| wc -l` | 10.982 | 5.334 |
+| `tail -n 20 data \| cut -d ' ' -f1` | 4.982 | 1.469 |
+| `cut -d ' ' -f2 data \| uniq \| wc -l` | 9.249 | 4.905 |
 
 These are small synthetic command workloads (512 entries or 16,384
 text lines), not general shell, recursive search or end-to-end agent

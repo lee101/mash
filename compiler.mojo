@@ -2,10 +2,19 @@
 from std.pathlib import Path
 from parser import Pipeline
 from listing import supports_listing
+from sed_ops import SedOp
+from cut_ops import CutOp
+from tr_ops import TrOp
 
 comptime HEAD = 1
 comptime FILTER = 2
 comptime COUNT = 3
+comptime SED = 4
+comptime CUT = 5
+comptime TR = 6
+comptime UNIQ = 7
+comptime TAIL = 8
+comptime SKIP = 9
 
 
 struct Stage(Copyable, Movable):
@@ -19,10 +28,11 @@ struct Stage(Copyable, Movable):
     var count_only: Bool
     var seen: Int
     var matched: Int
+    var slot: Int
 
     def __init__(out self, op: Int):
         self.op = op
-        self.limit = 10 if op == HEAD else -1
+        self.limit = 10 if op == HEAD or op == TAIL else -1
         self.pattern = String()
         self.fold = False
         self.invert = False
@@ -31,17 +41,39 @@ struct Stage(Copyable, Movable):
         self.count_only = False
         self.seen = 0
         self.matched = 0
+        self.slot = 0
+
+
+struct Window(Copyable, Movable):
+    var rows: List[String]
+    var next: Int
+    var terminated: Bool
+
+    def __init__(out self):
+        self.rows = List[String]()
+        self.next = 0
+        self.terminated = True
 
 
 struct Plan(Copyable, Movable):
     var file: String
     var stages: List[Stage]
     var stop: Bool
+    var edits: List[SedOp]
+    var cuts: List[CutOp]
+    var translations: List[TrOp]
+    var windows: List[Window]
+    var output: List[UInt8]
 
     def __init__(out self):
         self.file = String()
         self.stages = List[Stage]()
         self.stop = False
+        self.edits = List[SedOp]()
+        self.cuts = List[CutOp]()
+        self.translations = List[TrOp]()
+        self.windows = List[Window]()
+        self.output = List[UInt8]()
 
 
 def _operand(mut plan: Plan, args: List[String], i: Int, first: Bool) raises:
@@ -101,6 +133,30 @@ def _filter(mut plan: Plan, args: List[String], first: Bool, last: Bool) raises:
     plan.stages.append(stage^)
 
 
+def _sed(mut plan: Plan, args: List[String], first: Bool) raises:
+    var i = 1
+    var quiet = False
+    while i < len(args):
+        if args[i] == "-n":
+            quiet = True
+        elif args[i] == "-e" or args[i] == "--":
+            i += 1
+            break
+        elif args[i].startswith("-"):
+            raise Error("unsupported sed option")
+        else:
+            break
+        i += 1
+    if i >= len(args): raise Error("missing sed script")
+    _operand(plan, args, i + 1, first)
+    var stage = Stage(SED)
+    stage.slot = len(plan.edits)
+    var edit = SedOp(args[i], quiet)
+    stage.limit = edit.last_input()
+    plan.edits.append(edit^)
+    plan.stages.append(stage^)
+
+
 def lower(pipe: Pipeline) raises -> Plan:
     var plan = Plan()
     if len(pipe.commands) > 64:
@@ -109,23 +165,57 @@ def lower(pipe: Pipeline) raises -> Plan:
         ref args = pipe.commands[index].args
         ref name = args[0]
         var first = index == 0
-        if name == "head":
-            var s = Stage(HEAD)
+        if name == "head" or name == "tail":
+            var s = Stage(HEAD if name == "head" else TAIL)
             var i = 1
             if len(args) > 2 and args[1] == "-n":
-                s.limit = _count(args[2])
+                if name == "tail" and args[2].startswith("+"):
+                    s.op = SKIP
+                    s.limit = max(1, _count(StringSlice(unsafe_from_utf8=args[2].as_bytes()[1:])))
+                else:
+                    s.limit = _count(args[2])
                 i = 3
+            elif len(args) > 1 and args[1].startswith("-n"):
+                s.limit = _count(StringSlice(unsafe_from_utf8=args[1].as_bytes()[2:]))
+                i = 2
             elif len(args) > 1 and args[1].startswith("-"):
                 s.limit = _count(StringSlice(unsafe_from_utf8=args[1].as_bytes()[1:]))
                 i = 2
             _operand(plan, args, i, first)
+            if s.op == TAIL:
+                s.slot = len(plan.windows)
+                plan.windows.append(Window())
             plan.stages.append(s^)
+        elif name == "sed":
+            _sed(plan, args, first)
+        elif name == "cut":
+            var opts = args.copy()
+            if first:
+                if len(args) < 3: raise Error("cut requires input")
+                _operand(plan, args, len(args) - 1, True)
+                _ = opts.pop()
+            var stage = Stage(CUT)
+            stage.slot = len(plan.cuts)
+            plan.cuts.append(CutOp(opts))
+            plan.stages.append(stage^)
+        elif name == "tr" and not first:
+            var stage = Stage(TR)
+            stage.slot = len(plan.translations)
+            plan.translations.append(TrOp(args))
+            plan.stages.append(stage^)
+        elif name == "uniq":
+            _operand(plan, args, 1, first)
+            plan.stages.append(Stage(UNIQ))
         elif name == "grep" or name == "rg":
             _filter(plan, args, first, index + 1 == len(pipe.commands))
         elif name == "cat":
             _operand(plan, args, 1, first)
-        elif not first and name == "wc" and len(args) == 2 and args[1] == "-l" and index + 1 == len(pipe.commands):
-            plan.stages.append(Stage(COUNT))
+        elif not first and name == "wc" and len(args) == 2 and index + 1 == len(pipe.commands):
+            if args[1] not in ("-l", "-c", "-w"):
+                raise Error("unsupported wc option")
+            var stage = Stage(COUNT)
+            stage.pattern = args[1]
+            plan.stages.append(stage^)
         elif first and supports_listing(args):
             if name == "ls" and len(args) > 1 and not args[len(args) - 1].startswith("-") and not Path(args[len(args) - 1]).is_dir():
                 raise Error("ls file operand")

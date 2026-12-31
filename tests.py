@@ -2,6 +2,7 @@
 
 import os
 from pathlib import Path
+import random
 import subprocess
 import tempfile
 import unittest
@@ -33,6 +34,12 @@ class ShellTests(unittest.TestCase):
         )
         (cls.cwd / "no newline").write_bytes(b"first\nsecond")
         (cls.cwd / "empty").touch()
+        (cls.cwd / "rows").write_bytes(
+            b"id:x:one\nid:x:one\nid:y:two\nplain\n\n:a::\nlast:x:end"
+        )
+        (cls.cwd / "large").write_bytes(
+            b"aa:bbb:cc\n" * 10000 + b"x" * 70000 + b"\nlast\n\n"
+        )
 
     def shell(self, *argv):
         return subprocess.run(
@@ -95,6 +102,43 @@ class ShellTests(unittest.TestCase):
             "grep -i alpha data | head -2 | grep -n beta | wc -l",
         ])
 
+    def test_edits(self):
+        self.check_cases([
+            "sed -n '2,4p' data", "sed -n -e '3p' rows | wc -l",
+            "sed '1,3d' rows", "sed '2,$d' rows", "sed 2p 'no newline'",
+            "sed '1,3p' data | head -1", "head -1 rows | sed p",
+            "sed 's/:/ /g' rows", "sed -e 's#id#ID#' rows | grep ID",
+            "sed 's/x//g' rows | tail -2", "sed 's/end//' rows | wc -c",
+            "cat rows | tr a-z A-Z | sed -n '2,4p' | cut -d: -f2",
+            "cut -d: -f1,3- rows", "cut -s -d : -f 2 rows | uniq",
+            "cut -b 2-5 rows | wc -c", "cat rows | cut -c1-2 | head -4",
+            "cat rows | tr -d ':'", "cat rows | tr -s : | wc -w",
+            "cat rows | tr '[:lower:]' '[:upper:]' | tail -n +3",
+            "cat data | tr a-z A-Z | grep ALPHA | wc -c",
+            "cat 'no newline' | tr -d second | wc -c",
+            "sed 's/second//' 'no newline' | uniq",
+            "sed 's/b/v/g' large", "cut -d: -f2- large",
+            "sed -n '9998,10003p' large | tr a-z A-Z",
+            "sed -n '2,5p' data | sed p | head -3",
+            "sed -n '/alpha/p' data", "sed '/beta/!d' data",
+            "sed '/beta/s/a/A/g' data", "sed -n '1,3!p' data",
+            "cut -s -d : -f1-3 rows", "cut -d: -f7 rows",
+        ])
+
+    def test_windows(self):
+        self.check_cases([
+            "tail rows", "tail -0 rows", "tail -n 3 rows", "tail -n2 rows",
+            "tail -n +1 rows", "tail -n +5 rows", "tail -1 empty",
+            "tail -3 rows | head -2", "head -4 data | tail -2 | tail -1",
+            "cat data | tail -4 | head -2 | tail -1 | wc -l",
+            "tail -3 rows | grep x | tail -2 | wc -c",
+            "sed -n '2,5p' rows | tail -2", "ls entries | tail -2",
+            "uniq rows", "cat rows | uniq | wc -l", "cat rows | wc -w",
+            "cat 'no newline' | wc -c", "grep -n x rows | wc -c",
+            "tail -4 large", "tail -n 1 large", "tail -n 20000 large",
+            "grep -v last large | tail -3 | head -2",
+        ])
+
     def test_whole_expression_fallback(self):
         self.check_cases([
             "echo once && printf '%s\\n' end",
@@ -106,7 +150,34 @@ class ShellTests(unittest.TestCase):
             "echo once # rest is a comment",
             "echo once; echo $(pwd)",
             "echo 'one\ntwo' | head -1", "grep -c alpha data | cat",
+            "sed 's/[a-z]/X/g' data", "sed -n '/^alpha/p' data",
+            "cut --complement -f1 rows", "cat data | tr -d '\\n'",
+            "uniq -c rows", "tail -c 4 rows", "sed '1q' data",
         ], native=False)
+
+    def test_native_and_fallback_c_string_boundaries(self):
+        for size in (7, 15, 16, 22, 23, 24, 31, 32, 63, 64, 127, 128):
+            name = "x" * size
+            (self.cwd / name).write_text("test\n")
+            self.check_cases(["cat " + name])
+            command = "printf " + name[:size - 7] if size > 7 else "echo $0"
+            self.check_cases([command], native=False)
+
+    def test_composed_text_stages(self):
+        (self.cwd / "fixture").write_bytes(b"one:1\none:1\ntwo:2\nabc\n\n\n:abc:x\nfinal")
+        rng = random.Random(26)
+        stages = [
+            "head -3", "head -0", "tail -4", "tail -n +2", "tail -2", "uniq",
+            "cut -s -d: -f1", "cut -d: -f2-", "cut -c1-3", "tr -d a",
+            "tr a-z A-Z", "sed p", "sed 2d", "sed -n 1,3p", "sed s/a/Z/g",
+            "sed s/final//", "grep -Fv one", "grep -n a",
+        ]
+        cases = []
+        for _ in range(250):
+            pipeline = " | ".join(rng.choices(stages, k=rng.randint(1, 6)))
+            suffix = rng.choice(["", " | wc -w", " | wc -l", " | wc -c"])
+            cases.append("cat fixture | " + pipeline + suffix)
+        self.check_cases(cases)
 
     def test_planning_never_executes_a_prefix(self):
         expr = "echo once; echo changed >> marker"
