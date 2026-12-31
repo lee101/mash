@@ -1,0 +1,12 @@
+[workspace]
+name = "mash"
+version = "0.1.0"
+channels = ["https://conda.modular.com/max-nightly", "conda-forge"]
+platforms = ["linux-64"]
+
+[dependencies]
+mojo = "==1.1.0.dev2026081105"
+
+[tasks]
+build = "bash build.sh"
+test = { cmd = "mojo run test_parser.mojo && mojo run test_listing.mojo && mojo run test_engine.mojo && python3 tests.py", depends-on = ["build"] }

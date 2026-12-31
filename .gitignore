@@ -1,0 +1,4 @@
+mash
+.build/
+.pixi/
+__pycache__/
