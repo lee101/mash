@@ -296,8 +296,10 @@ line splitting. Mash reads 64 KiB blocks, adds byte lengths directly for
 `-c`, and uses SIMD for newlines and ASCII word starts. Blocks containing
 non-ASCII or non-whitespace control bytes use scalar word counting.
 Sed skips unmatched substitutions and stops early on bounded quiet print
-ranges. Contiguous cut fields borrow the line buffer. ASCII case conversion
-uses SIMD. Tail scans seekable files backward in 16 KiB blocks and retains
+ranges. Contiguous cut fields and byte ranges borrow the line buffer.
+Awk projections reuse field offsets across records. A final ASCII case
+conversion uses SIMD directly in the output batch for short rows.
+Tail scans seekable files backward in 16 KiB blocks and retains
 at most N rows for intermediate streams. Long lines and large N still cost
 memory. For `sort | head -K` and `sort | tail -K`, including reverse sorts,
 a heap retains at most K rows and only those rows are sorted at the end.
@@ -357,7 +359,36 @@ UTF-8, long rows and missing final newlines. These are behavioral checks,
 not a line-coverage percentage or a guarantee of Bash compatibility.
 The benchmark alternates fresh process launches with warm filesystem caches.
 
-### Checkout commands
+### Evaluate and benchmark individual tools
+
+```sh
+python3 bench.py --tools --eval             # 49 checks across 24 commands
+python3 bench.py --tool awk --tool tr --eval
+python3 bench.py --tool cut --runs 21
+python3 bench.py --tools --runs 21 --baseline /path/to/previous/mash
+python3 bench.py --checkout --eval          # real files, no timings
+```
+
+Each tool has at least two probes in `bench.py`. The harness compares
+stdout, stderr and exit status with Bash under `LC_ALL=C`, including
+expected status 1 for false predicates and missing matches. It runs Mash
+with `--native-only` and checks each timed result against the reference.
+Timings include startup, any surrounding pipeline and output capture;
+they do not isolate the cost of a single operator.
+
+In 21 interleaved runs on a shared Linux host, the median of the 49
+per-expression speed ratios was 2.36x versus Bash and 0.99x versus
+Mash `d70e57e`. Some short commands were slower than before. The largest
+improvements were on the 16,384-row generated file (median ms):
+
+| Expression | Bash | d70e57e | Mash | vs previous |
+| --- | ---: | ---: | ---: | ---: |
+| `cut -b 5-9,1-3,2-4 data` | 9.239 | 11.012 | 3.556 | 3.10x |
+| `tr a-z A-Z < data` | 8.199 | 16.509 | 5.995 | 2.75x |
+| `awk '{print NR,NF,$2}' data` | 17.754 | 14.884 | 7.424 | 2.00x |
+| `awk 'NF==3 {print $2}' data \| wc -l` | 16.117 | 13.725 | 7.529 | 1.82x |
+
+### Checkout commands at d70e57e
 
 `--checkout` runs 36 read-only commands against Mash's own source files.
 All 36 ran with `--native-only` (4 on `8245b6e`). The CLI suite checks

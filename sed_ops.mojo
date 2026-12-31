@@ -168,8 +168,7 @@ struct SedOp(Copyable, Movable):
         if copies > 1:
             var repeated = String()
             for _ in range(copies):
-                repeated += line
-                repeated += "\n"
+                repeated.write(line, "\n")
             return repeated^
         if copies == 1:
             return String(line, "\n")

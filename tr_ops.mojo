@@ -36,23 +36,20 @@ def _expand(spec: String) raises -> List[UInt8]:
     return result^
 
 
-def _case[upper: Bool](line: StringSlice) -> String:
+def convert_case[upper: Bool](mut buf: List[UInt8], start: Int):
     comptime W = simd_width_of[DType.uint8]()
     comptime base = UInt8(97 if upper else 65)
-    var n = line.byte_length()
-    var buf = List[UInt8](length=n, fill=0)
-    var src = line.unsafe_ptr()
+    var n = len(buf)
     var dst = buf.unsafe_ptr()
-    var i = 0
+    var i = start
     while i + W <= n:
-        var x = src.unsafe_load[width=W](i)
+        var x = dst.unsafe_load[width=W](i)
         dst.unsafe_store(i, (x - base).lt(26).select(x ^ 32, x))
         i += W
     while i < n:
-        var x = src[unsafe_offset=i]
+        var x = buf[i]
         buf[i] = x ^ 32 if x - base < 26 else x
         i += 1
-    return String(unsafe_from_utf8=buf^)
 
 
 struct TrOp(Copyable, Movable):
@@ -108,9 +105,12 @@ struct TrOp(Copyable, Movable):
             for b in dst: self.squeeze[Int(b)] = True
 
     def apply(self, line: StringSlice) raises -> String:
-        if self.case_mode == 1: return _case[True](line)
-        if self.case_mode == -1: return _case[False](line)
         var outbuf = List[UInt8](capacity=line.byte_length())
+        if self.case_mode:
+            outbuf.extend(line.as_bytes())
+            if self.case_mode == 1: convert_case[True](outbuf, 0)
+            else: convert_case[False](outbuf, 0)
+            return String(unsafe_from_utf8=outbuf^)
         var last = UInt16(256)
         for b in line.as_bytes():
             var x = self.table[Int(b)]

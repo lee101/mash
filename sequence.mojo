@@ -54,6 +54,6 @@ struct Sequence(Copyable, Movable):
         var result = String()
         if value < 0: result += "-"
         for _ in range(self.width - digits.byte_length() - Int(value < 0)):
-            result += "0"
+            result.write("0")
         result += digits
         return result^

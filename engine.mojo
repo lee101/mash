@@ -1,9 +1,11 @@
 from std.ffi import external_call
+from std.sys.info import simd_width_of
 from parser import parse, Pipeline
 from compiler import Plan, lower, HEAD, FILTER, COUNT, SED, CUT, TR, UNIQ, TAIL, SKIP, SORT, GROUP, NUMBER, AWK
 from predicates import predicate
 from listing import listing, preferred, sift_down
 from counts import count_stream, scalar_words
+from tr_ops import convert_case
 from mojo_search import contains_bytes
 
 comptime Bytes = Pointer[UInt8, MutUntrackedOrigin]
@@ -12,7 +14,7 @@ comptime BATCH = 65536
 
 def _flush(mut buffer: List[UInt8]) raises:
     if buffer:
-        print(StringSlice(from_utf8=buffer[:]), end="")
+        print(_text(buffer[:]), end="")
         buffer.clear()
 
 
@@ -20,7 +22,7 @@ def _emit(mut buffer: List[UInt8], line: Span[UInt8, _], newline: Bool) raises:
     if len(buffer) + len(line) + Int(newline) > BATCH:
         _flush(buffer)
     if len(line) >= BATCH:
-        print(StringSlice(from_utf8=line), end="\n" if newline else "")
+        print(_text(line), end="\n" if newline else "")
         return
     buffer.extend(line)
     if newline: buffer.append(10)
@@ -29,7 +31,7 @@ def _emit(mut buffer: List[UInt8], line: Span[UInt8, _], newline: Bool) raises:
 @always_inline
 def _ascii(line: Span[UInt8, _]) -> Bool:
     # An overlapping final load avoids scalar tails on typical short rows.
-    comptime W = 16
+    comptime W = simd_width_of[DType.uint8]()
     if len(line) < W:
         for b in line:
             if b >= 128: return False
@@ -43,6 +45,12 @@ def _ascii(line: Span[UInt8, _]) -> Bool:
     return not bits.gt(127).reduce_or()
 
 
+@always_inline
+def _text(line: Span[UInt8, _]) raises -> StringSlice[line.origin]:
+    if _ascii(line): return StringSlice(unsafe_from_utf8=line)
+    return StringSlice(from_utf8=line)
+
+
 def _words(line: Span[UInt8, _]) -> Int:
     var previous = UInt8(32)
     return scalar_words(line, previous)
@@ -52,7 +60,7 @@ def _padded(value: Int, width: Int) -> String:
     var digits = String(value)
     var result = String()
     for _ in range(width - digits.byte_length()):
-        result += " "
+        result.write(" ")
     result += digits
     return result^
 
@@ -92,12 +100,12 @@ def _line(mut plan: Plan, line: Span[UInt8, _], newline: Bool, start: Int = 0) r
         elif stage.op == NUMBER:
             if len(line) or stage.pattern == "-n":
                 stage.matched += 1
-                var text = _padded(stage.matched, 6) + "\t" + String(StringSlice(from_utf8=line))
+                var text = _padded(stage.matched, 6) + "\t" + String(_text(line))
                 _line(plan, text.as_bytes(), terminated, i + 1)
                 return
         elif stage.op == UNIQ:
             if stage.seen > 1 and stage.pattern.as_bytes() == line: return
-            stage.pattern = String(StringSlice(from_utf8=line))
+            stage.pattern = String(_text(line))
             terminated = True
         elif stage.op == GROUP:
             if stage.matched and stage.pattern.as_bytes() == line:
@@ -109,7 +117,7 @@ def _line(mut plan: Plan, line: Span[UInt8, _], newline: Bool, start: Int = 0) r
                 _emit_group(plan, i)
                 if plan.stop: return
                 plan.stop = upstream_stop
-            plan.stages[i].pattern = String(StringSlice(from_utf8=line))
+            plan.stages[i].pattern = String(_text(line))
             plan.stages[i].matched = 1
             return
         elif stage.op == SORT:
@@ -118,7 +126,7 @@ def _line(mut plan: Plan, line: Span[UInt8, _], newline: Bool, start: Int = 0) r
             if window.size > 64 * 1024 * 1024 or stage.seen > 1000000:
                 plan.sort_overflow = True
                 raise Error("sort input exceeds in-memory limit")
-            var row = StringSlice(unsafe_from_utf8=line) if _ascii(line) else StringSlice(from_utf8=line)
+            var row = _text(line)
             var k = stage.limit
             if k > 0 and len(window.rows) == k:
                 if preferred(row, window.rows[0], window.largest):
@@ -133,9 +141,9 @@ def _line(mut plan: Plan, line: Span[UInt8, _], newline: Bool, start: Int = 0) r
         elif stage.op == TAIL:
             ref window = plan.windows[stage.slot]
             if len(window.rows) < stage.limit:
-                window.rows.append(String(StringSlice(from_utf8=line)))
+                window.rows.append(String(_text(line)))
             else:
-                window.rows[window.next] = String(StringSlice(from_utf8=line))
+                window.rows[window.next] = String(_text(line))
                 window.next = (window.next + 1) % stage.limit
             window.terminated = terminated
             return
@@ -154,29 +162,49 @@ def _line(mut plan: Plan, line: Span[UInt8, _], newline: Bool, start: Int = 0) r
                 _line(plan, line, terminated, i + 1)
                 return
             if copies < 0 and contains_bytes(line, edit.needle):
-                var edited = edit.apply(StringSlice(from_utf8=line), stage.seen)
+                var edited = edit.apply(_text(line), stage.seen)
                 if edited and (terminated or edited.byte_length() > 1):
                     _line(plan, edited.as_bytes()[:edited.byte_length() - 1], terminated, i + 1)
                 return
         elif stage.op == AWK:
             if stage.seen == stage.limit: plan.stop = True
-            var fields = plan.awk[stage.slot].apply(StringSlice(from_utf8=line), stage.seen)
+            # Project owns its output, so downstream awk stages can reuse the spans.
+            var row = _text(line)
+            var fields = plan.awk[stage.slot].project(row, stage.seen, plan.field_spans)
             if fields:
                 _line(plan, fields.as_bytes()[:fields.byte_length() - 1], True, i + 1)
             return
         elif stage.op == CUT:
             ref cut = plan.cuts[stage.slot]
-            if cut.fields and len(cut.runs) == 1:
-                var lo, hi = cut.field_span(line)
-                if lo >= 0:
-                    _line(plan, line[lo:hi], True, i + 1)
+            if len(cut.runs) == 1:
+                if cut.fields:
+                    var lo, hi = cut.field_span(line)
+                    if lo >= 0:
+                        _line(plan, line[lo:hi], True, i + 1)
+                else:
+                    var lo, hi = cut.runs[0]
+                    var slice = line[min(lo, len(line)):min(hi, len(line))]
+                    _ = _text(slice)
+                    _line(plan, slice, True, i + 1)
                 return
-            var fields = cut.apply(StringSlice(from_utf8=line))
+            var fields = cut.apply(_text(line))
             if fields:
                 _line(plan, fields.as_bytes()[:fields.byte_length() - 1], True, i + 1)
             return
         elif stage.op == TR:
-            var text = plan.translations[stage.slot].apply(StringSlice(from_utf8=line))
+            var mode = plan.translations[stage.slot].case_mode
+            if mode and i + 1 == len(plan.stages) and len(line) < BATCH:
+                if len(plan.output) + len(line) + Int(terminated) > BATCH:
+                    _flush(plan.output)
+                var pos = len(plan.output)
+                plan.output.extend(line)
+                if mode == 1:
+                    convert_case[True](plan.output, pos)
+                else:
+                    convert_case[False](plan.output, pos)
+                if terminated: plan.output.append(10)
+                return
+            var text = plan.translations[stage.slot].apply(_text(line))
             if terminated or text:
                 _line(plan, text.as_bytes(), terminated, i + 1)
             return
@@ -208,7 +236,7 @@ def _line(mut plan: Plan, line: Span[UInt8, _], newline: Bool, start: Int = 0) r
                 plan.stop = upstream_stop
             terminated = True
             if number:
-                var numbered = String(number) + (":" if selected else "-") + String(StringSlice(from_utf8=line))
+                var numbered = String(number) + (":" if selected else "-") + String(_text(line))
                 _line(plan, numbered.as_bytes(), True, i + 1)
                 return
     _emit(plan.output, line, terminated)
@@ -385,7 +413,7 @@ def _generate(pipe: Pipeline, mut plan: Plan) raises:
             var newline = len(args) < 2 or args[1] != "-n"
             var start = 1 if newline else 2
             for i in range(start, len(args)):
-                if i > start: text += " "
+                if i > start: text.write(" ")
                 text += args[i]
             if newline or text: _line(plan, text.as_bytes(), newline)
         return
@@ -425,7 +453,12 @@ def execute(pipe: Pipeline, mut plan: Plan) -> Int:
         if plan.sort_overflow:
             msg = "mash: sort exceeds 64 MiB or 1000000 rows\n"
             status = 2
-        _ = external_call["write", Int](Int(2), msg.unsafe_ptr(), msg.byte_length())
+        var sent = 0
+        while sent < msg.byte_length():
+            var ptr = msg.unsafe_ptr().unsafe_offset(sent)
+            var n = external_call["write", Int](Int(2), ptr, msg.byte_length() - sent)
+            if n <= 0: break
+            sent += n
     ref source = pipe.commands[0].args
     if source[0] == "false":
         status = 1
@@ -506,6 +539,6 @@ struct Program(Movable):
                     cursor += 1
                 if not code: code = Int(plan.stages[cursor].matched == 0)
                 cursor += 1
-            if i: result += " "
-            result += String(code)
+            if i: result.write(" ")
+            result.write(code)
         return result^

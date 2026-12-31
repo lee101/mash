@@ -16,9 +16,8 @@ def _index(digits: Span[UInt8, _]) raises -> Int:
     return n
 
 
-def _runs(spec: StringSlice) raises -> List[Run]:
+def _runs(spec: StringSlice, mut ranges: List[Run]) raises:
     var data = spec.as_bytes()
-    var ranges = List[Run]()
     var start = 0
     var dash = -1
     for i in range(len(data) + 1):
@@ -44,14 +43,17 @@ def _runs(spec: StringSlice) raises -> List[Run]:
 
     # Input coordinates are one-based inclusive; runs are zero-based half-open.
     sort(Span(ranges))
-    var merged = List[Run]()
-    for r in ranges:
-        var last = len(merged) - 1
-        if last >= 0 and r[0] <= merged[last][1]:
-            merged[last] = (merged[last][0], max(merged[last][1], r[1]))
+    var count = 0
+    for i in range(len(ranges)):
+        var lo, hi = ranges[i]
+        if count and lo <= ranges[count - 1][1]:
+            hi = max(hi, ranges[count - 1][1])
+            ranges[count - 1] = (ranges[count - 1][0], hi)
         else:
-            merged.append(r)
-    return merged^
+            ranges[count] = (lo, hi)
+            count += 1
+    while len(ranges) > count:
+        _ = ranges.pop()
 
 
 struct CutOp(Copyable, Movable):
@@ -94,7 +96,7 @@ struct CutOp(Copyable, Movable):
             else:
                 if self.runs: raise Error("multiple cut selections")
                 self.fields = key == 102
-                self.runs = _runs(StringSlice(unsafe_from_utf8=value))
+                _runs(StringSlice(unsafe_from_utf8=value), self.runs)
             i += 1
         if not self.runs or (not self.fields and (custom or self.suppress)):
             raise Error("invalid cut options")

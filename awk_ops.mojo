@@ -135,9 +135,13 @@ struct AwkOp(Copyable, Movable):
         return n >= self.threshold
 
     def apply(self, line: StringSlice, number: Int) raises -> String:
+        var spans = List[Tuple[Int, Int]]()
+        return self.project(line, number, spans)
+
+    def project(self, line: StringSlice, number: Int, mut spans: List[Tuple[Int, Int]]) raises -> String:
         if self.condition == RECORD and not self.accepts(number): return ""
         var data = line.as_bytes()
-        var spans = List[Tuple[Int, Int]]()
+        spans.clear()
         var nf = 0
         var last = (0, len(data))
         # Retain just the requested prefix and final field, without copying strings.
@@ -158,10 +162,10 @@ struct AwkOp(Copyable, Movable):
         if self.condition == COUNT and not self.accepts(nf): return ""
         var result = String()
         for i in range(len(self.projection)):
-            if i: result += " "
+            if i: result.write(" ")
             var key = self.projection[i]
-            if key == RECORD: result += String(number)
-            elif key == COUNT: result += String(nf)
+            if key == RECORD: result.write(number)
+            elif key == COUNT: result.write(nf)
             elif key == 0: result += line
             elif key == LAST or key <= nf:
                 var a, b = last if key == LAST else spans[key - 1]

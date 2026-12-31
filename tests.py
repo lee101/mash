@@ -6,10 +6,11 @@ import random
 import re
 import shutil
 import subprocess
+import sys
 import tempfile
 import unittest
 
-from bench import CHECKOUT
+from bench import CHECKOUT, TOOLS
 
 
 MASH = Path(__file__).resolve().with_name("mash")
@@ -235,6 +236,30 @@ class ShellTests(unittest.TestCase):
         self.cwd = MASH.parent
         self.env = dict(self.env, PWD=str(self.cwd))
         self.check_cases(CHECKOUT)
+
+    def test_tool_probes(self):
+        self.assertEqual(len(TOOLS), 24)
+        proc = self.shell(sys.executable, MASH.with_name("bench.py"), "--tools", "--eval")
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        self.assertEqual(proc.stdout.count(b"PASS  status="), sum(map(len, TOOLS.values())))
+        # A silent zero exit must not pass the false probe.
+        proc = self.shell(sys.executable, MASH.with_name("bench.py"), "--tool", "false",
+                          "--eval", "--baseline", shutil.which("true"))
+        self.assertNotEqual(proc.returncode, 0)
+        self.assertIn(b"mismatch: false", proc.stderr)
+
+    def test_borrowed_rows_and_batches(self):
+        lines = ["aZ" * n + "é XYZ" for n in (0, 7, 16, 31, 32, 64, 32768)]
+        (self.cwd / "mixed").write_text("\n".join(lines * 3), encoding="utf-8")
+        self.check_cases([
+            "tr a-z A-Z < mixed", "tr A-Z a-z < mixed",
+            "tr a-z A-Z < mixed | tr A-Z a-z", "cut -b 1-2 mixed",
+            "cut -b 100000- mixed", "cut -b 1-4,3-6 rows",
+            "awk '{print NR,$2,NF}' mixed | awk '{print $2,$1}'",
+            "awk -F: '{print $2,$1,NF}' rows | awk '{print NR,$NF,$3}'",
+        ])
+        proc = self.shell(MASH, "--native-only", "-c", "cut -b1 mixed | wc -l")
+        self.assertIn(b"cannot read input", proc.stderr)
 
     def test_search_terms(self):
         self.check_cases([

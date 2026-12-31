@@ -121,6 +121,5 @@ def listing(args: List[String], limit: Int) raises -> String:
         n = min(limit, n)
     var result = String()
     for i in range(n):
-        result += entries[i]
-        result += "\n"
+        result.write(entries[i], "\n")
     return result^

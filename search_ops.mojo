@@ -36,7 +36,7 @@ def compile_terms(mut terms: List[Term], pattern: String, fixed: Bool, extended:
     while True:
         var prefix = i < len(data) and data[i] == 94
         i += Int(prefix)
-        var literal = List[UInt8]()
+        var literal = List[UInt8](capacity=min(32, len(data) - i))
         while i < len(data) and data[i] != 124 and data[i] != 36:
             if data[i] == 92 and extended:
                 i += 1

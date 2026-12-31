@@ -89,6 +89,7 @@ struct Plan(Copyable, Movable):
     var cuts: List[CutOp]
     var translations: List[TrOp]
     var awk: List[AwkOp]
+    var field_spans: List[Tuple[Int, Int]]
     var sequence: Optional[Sequence]
     var windows: List[Window]
     var output: List[UInt8]
@@ -105,6 +106,7 @@ struct Plan(Copyable, Movable):
         self.cuts = List[CutOp]()
         self.translations = List[TrOp]()
         self.awk = List[AwkOp]()
+        self.field_spans = List[Tuple[Int, Int]]()
         self.sequence = None
         self.windows = List[Window]()
         self.output = List[UInt8]()

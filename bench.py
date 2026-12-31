@@ -10,6 +10,37 @@ from time import perf_counter_ns
 
 
 MASH = Path(__file__).resolve().with_name("mash")
+
+# Both probes run in evaluation and timing modes. Keep the expected status
+# explicit so a broken fixture cannot turn two failing launches into a pass.
+TOOLS = {
+    "ls": ("ls entries", "ls -A entries | head -20"),
+    "pwd": ("pwd", "pwd | wc -l"),
+    "true": ("true", "true && echo yes"),
+    "false": ("false", "false || echo no"),
+    ":": (":", ": ignored && echo ready"),
+    "test": ("test -s data", "test -d data"),
+    "[": ("[ -d entries ]", "[ 12 -lt 3 ]"),
+    "seq": ("seq -w 20000", "seq 100000 | tail -5"),
+    "awk": ("awk '{print NR,NF,$2}' data", "awk 'NF==3 {print $2}' data | wc -l"),
+    "echo": ("echo 'two words'", "echo -n 'no newline'"),
+    "printf": (r"printf '%s\n' one two three", r"printf '%s\n' '' 'a b'"),
+    "basename": ("basename src/main.mojo .mojo", "basename 'dir/file name'"),
+    "dirname": ("dirname src/main.mojo tests/a", "dirname single"),
+    "cat": ("cat data", "cat -b rows"),
+    "head": ("head -20 data", "head -n 2 rows"),
+    "tail": ("tail -20 data", "tail -n +3 rows"),
+    "sed": ("sed 's/needle/match/g' data", "sed -n '1,4p;10,16p' data"),
+    "cut": ("cut -d ' ' -f2 data", "cut -b 5-9,1-3,2-4 data"),
+    "tr": ("tr a-z A-Z < data", "tr -s : < rows"),
+    "sort": ("sort -r data | head -10", "sort -u rows"),
+    "uniq": ("uniq -c rows", "cut -d ' ' -f2 data | uniq -c"),
+    "grep": ("grep -Fc needle data", "grep -q absent data"),
+    "rg": ("rg -n '^0000|needle' data", "rg -nA1 '^a' rows"),
+    "wc": ("wc -w data", "wc -c < rows", "wc -l data"),
+}
+STATUS_ONE = {"false", "test -d data", "[ 12 -lt 3 ]", "grep -q absent data"}
+
 CASES = (
     "pwd && echo ok",
     "ls entries | head -20 && pwd",
@@ -72,6 +103,7 @@ CHECKOUT = (
 
 
 def fixtures(root):
+    (root / "rows").write_bytes(b"a:b\na:b\n\nc::d\nc::d\nlast")
     entries = root / "entries"
     entries.mkdir()
     for i in range(511, -1, -1):
@@ -89,22 +121,29 @@ def benchmark(root, runs, baseline=None, cases=CASES):
         start = perf_counter_ns()
         proc = subprocess.run(
             argv, cwd=root, env=env, stdin=subprocess.DEVNULL,
-            capture_output=True, timeout=10, check=True,
+            capture_output=True, timeout=10,
         )
         elapsed = perf_counter_ns() - start
-        if proc.stderr:
-            raise RuntimeError(f"{argv}: unexpected stderr {proc.stderr!r}")
-        return proc.stdout, elapsed
+        return (proc.returncode, proc.stdout, proc.stderr), elapsed
 
-    print(f"{runs} paired runs, warm cache, median process time (ms), LC_ALL=C")
-    print("    Bash     Mash  Bash/Mash " + (" Previous  Prev/Mash " if baseline else "") + " command")
+    if runs:
+        print(f"{runs} paired runs, warm cache, median process time (ms), LC_ALL=C")
+        print("    Bash     Mash  Bash/Mash " + (" Previous  Prev/Mash " if baseline else "") + " command")
     for expr in cases:
         commands = [["bash", "--noprofile", "--norc", "-c", expr]]
         for binary in ([MASH, baseline] if baseline else [MASH]):
             commands.append([binary, "--native-only", "-c", expr])
         expected = invoke(commands[0])[0]
-        if not expected or any(invoke(cmd)[0] != expected for cmd in commands[1:]):
-            raise RuntimeError(f"warmup output mismatch: {expr}")
+        if expected[0] != int(expr in STATUS_ONE) or expected[2]:
+            raise RuntimeError(f"Bash fixture failed: {expr}: status {expected[0]}, {expected[2][:200]!r}")
+        for cmd in commands[1:]:
+            actual = invoke(cmd)[0]
+            if actual != expected:
+                raise RuntimeError(f"{cmd[0]} mismatch: {expr}: status {actual[0]}, "
+                                   f"stdout {actual[1][:120]!r}, stderr {actual[2][:120]!r}")
+        if not runs:
+            print(f"PASS  status={expected[0]}  {expr}")
+            continue
         samples = [[] for _ in commands]
         for i in range(runs):
             for j in range(len(commands)):
@@ -121,15 +160,25 @@ def benchmark(root, runs, baseline=None, cases=CASES):
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--runs", type=int, default=20)
-    parser.add_argument("--checkout", action="store_true", help="inspect the Mash checkout instead of generated fixtures")
+    suite = parser.add_mutually_exclusive_group()
+    suite.add_argument("--checkout", action="store_true", help="inspect the Mash checkout instead of generated fixtures")
+    suite.add_argument("--tools", action="store_true", help="exercise every native command")
+    suite.add_argument("--tool", action="append", choices=TOOLS, help="select one command (repeatable)")
+    parser.add_argument("--eval", action="store_true", help="check parity without timing")
     parser.add_argument("--baseline", type=Path, help="also compare a previous Mash executable")
     args = parser.parse_args()
     if args.runs < 1:
         parser.error("--runs must be positive")
     baseline = args.baseline.resolve() if args.baseline else None
+    runs = 0 if args.eval else args.runs
     if args.checkout:
-        benchmark(MASH.parent, args.runs, baseline, CHECKOUT)
+        benchmark(MASH.parent, runs, baseline, CHECKOUT)
     else:
         with tempfile.TemporaryDirectory(prefix="mash-bench-") as temp:
             fixtures(Path(temp))
-            benchmark(Path(temp), args.runs, baseline)
+            if args.tools or args.tool:
+                for tool in args.tool or TOOLS:
+                    print(f"\nTool: {tool}")
+                    benchmark(Path(temp), runs, baseline, TOOLS[tool])
+            else:
+                benchmark(Path(temp), runs, baseline)
