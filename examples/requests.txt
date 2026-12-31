@@ -1,0 +1,10 @@
+200 GET /health
+200 GET /docs
+404 GET /old
+200 GET /docs
+500 POST /jobs
+500 POST /jobs
+201 POST /jobs
+200 GET /health
+404 GET /favicon.ico
+200 GET /docs

@@ -4,7 +4,8 @@ from engine import Program
 
 def main() raises:
     with assert_raises():
-        _ = Program("echo should-not-run; sort data")
+        _ = Program("echo should-not-run; sort -n data")
+    var grouped = Program("printf '%s\\n' b a a b a | sort -r | uniq -c | head -1 | grep -q '2 b'")
     var plan = Program("echo word | head -1 | grep -q word && true")
     var miss = Program("echo test | grep -q missing")
     var none = Program("echo data | head -0 | grep -q data")
@@ -17,3 +18,5 @@ def main() raises:
         assert_equal(none.run(), 1)
         assert_equal(edits.run(), 0)
         assert_equal(edits.plans[0].stages[5].seen, 1)
+        assert_equal(grouped.run(), 0)
+        assert_equal(grouped.pipeline_status(), String("0 0 0 0 0"))

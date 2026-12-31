@@ -1,6 +1,6 @@
 from std.ffi import external_call
 from parser import parse, Pipeline
-from compiler import Plan, Window, lower, HEAD, FILTER, COUNT, SED, CUT, TR, UNIQ, TAIL, SKIP
+from compiler import Plan, lower, HEAD, FILTER, COUNT, SED, CUT, TR, UNIQ, TAIL, SKIP, SORT, GROUP, NUMBER
 from listing import listing
 from mojo_search import contains_bytes
 
@@ -34,6 +34,29 @@ def _words(line: Span[UInt8, _]) -> Int:
     return count
 
 
+def _padded(value: Int, width: Int) -> String:
+    var digits = String(value)
+    var result = String()
+    for _ in range(width - digits.byte_length()):
+        result += " "
+    result += digits
+    return result^
+
+
+def _emit_group(mut plan: Plan, i: Int) raises:
+    ref stage = plan.stages[i]
+    var count = stage.matched
+    stage.matched = 0
+    if not count or (stage.slot == 100 and count == 1) or (stage.slot == 117 and count > 1):
+        return
+    var value = String()
+    if stage.slot == 99:  # GNU uniq -c: right-align in a seven-column field.
+        value = _padded(count, 7)
+        value += " "
+    value += stage.pattern
+    _line(plan, value.as_bytes(), True, i + 1)
+
+
 def _line(mut plan: Plan, line: Span[UInt8, _], newline: Bool, start: Int = 0) raises:
     var terminated = newline
     for i in range(start, len(plan.stages)):
@@ -52,10 +75,37 @@ def _line(mut plan: Plan, line: Span[UInt8, _], newline: Bool, start: Int = 0) r
             return
         elif stage.op == SKIP:
             if stage.seen < stage.limit: return
+        elif stage.op == NUMBER:
+            if len(line) or stage.pattern == "-n":
+                stage.matched += 1
+                var text = _padded(stage.matched, 6) + "\t" + String(StringSlice(from_utf8=line))
+                _line(plan, text.as_bytes(), terminated, i + 1)
+                return
         elif stage.op == UNIQ:
             if stage.seen > 1 and stage.pattern.as_bytes() == line: return
             stage.pattern = String(StringSlice(from_utf8=line))
             terminated = True
+        elif stage.op == GROUP:
+            if stage.matched and stage.pattern.as_bytes() == line:
+                stage.matched += 1
+                return
+            if stage.matched:
+                var upstream_stop = plan.stop
+                plan.stop = False
+                _emit_group(plan, i)
+                if plan.stop: return
+                plan.stop = upstream_stop
+            plan.stages[i].pattern = String(StringSlice(from_utf8=line))
+            plan.stages[i].matched = 1
+            return
+        elif stage.op == SORT:
+            ref window = plan.windows[stage.slot]
+            window.size += len(line)
+            if window.size > 64 * 1024 * 1024 or len(window.rows) >= 1000000:
+                plan.sort_overflow = True
+                raise Error("sort input exceeds in-memory limit")
+            window.rows.append(String(StringSlice(from_utf8=line)))
+            return
         elif stage.op == TAIL:
             ref window = plan.windows[stage.slot]
             if len(window.rows) < stage.limit:
@@ -100,7 +150,8 @@ def _line(mut plan: Plan, line: Span[UInt8, _], newline: Bool, start: Int = 0) r
                 _line(plan, text.as_bytes(), terminated, i + 1)
             return
         elif stage.op == FILTER:
-            if contains_bytes(line, stage.pattern, stage.fold) == stage.invert:
+            var fits = not stage.exact or len(line) == stage.pattern.byte_length()
+            if (fits and contains_bytes(line, stage.pattern, stage.fold)) == stage.invert:
                 return
             stage.matched += 1
             if stage.quiet or stage.matched == stage.limit:
@@ -115,19 +166,31 @@ def _line(mut plan: Plan, line: Span[UInt8, _], newline: Bool, start: Int = 0) r
     _emit(plan.output, line, terminated)
 
 
-def _flush_windows(mut plan: Plan) raises:
-    # A tail is a barrier. Each downstream stage receives only the retained
-    # suffix; an earlier head stopping the source must not truncate the suffix.
+def _finish(mut plan: Plan) raises:
+    # Drain barriers in pipeline order, including the last pending uniq run.
+    # An upstream head stopping its source must not truncate buffered rows.
     for i in range(len(plan.stages)):
-        if plan.stages[i].op != TAIL: continue
+        var op = plan.stages[i].op
+        if op == GROUP:
+            plan.stop = False
+            _emit_group(plan, i)
+            continue
+        if op != TAIL and op != SORT: continue
         var slot = plan.stages[i].slot
-        var window = Window()
-        swap(window, plan.windows[slot])
+        var rows = List[String]()
+        swap(rows, plan.windows[slot].rows)
+        var reverse = plan.windows[slot].reverse
+        var unique = plan.windows[slot].unique
+        var offset = plan.windows[slot].next
+        var terminated = plan.windows[slot].terminated
         plan.stop = False
-        var n = len(window.rows)
+        var n = len(rows)
+        if op == SORT: sort(Span(rows))
         for j in range(n):
-            ref row = window.rows[(window.next + j) % n]
-            _line(plan, row.as_bytes(), j + 1 < n or window.terminated, i + 1)
+            var index = n - j - 1 if reverse else (offset + j) % n
+            ref row = rows[index]
+            if unique and index > 0 and row == rows[index - 1]: continue
+            _line(plan, row.as_bytes(), j + 1 < n or terminated, i + 1)
             if plan.stop: break
 
 
@@ -188,19 +251,55 @@ def _file(mut plan: Plan) raises:
     if failed != 0 or invalid: raise Error("read failed")
 
 
+def _path_part(path: String, parent: Bool) -> String:
+    # Only split at ASCII slashes, never inside a UTF-8 code point.
+    var data = path.as_bytes()
+    var end = len(data)
+    while end and data[end - 1] == 47: end -= 1
+    if not end and len(data): return "/"
+    var i = end
+    while i and data[i - 1] != 47: i -= 1
+    if not parent: return String(StringSlice(unsafe_from_utf8=data[i:end]))
+    if not i: return "."
+    while i > 1 and data[i - 1] == 47: i -= 1
+    return String(StringSlice(unsafe_from_utf8=data[:i]))
+
+
 def _generate(pipe: Pipeline, mut plan: Plan) raises:
     if plan.file:
         _file(plan)
         return
     ref args = pipe.commands[0].args
     if args[0] == "true" or args[0] == "false": return
+    if args[0] == "basename" or args[0] == "dirname":
+        if plan.stop: return
+        var parent = args[0] == "dirname"
+        var count = len(args) if parent else 2
+        for i in range(1, count):
+            var part = _path_part(args[i], parent)
+            if not parent and len(args) == 3 and part != args[2] and part.endswith(args[2]):
+                var n = part.byte_length() - args[2].byte_length()
+                _line(plan, part.as_bytes()[:n], True)
+            else:
+                _line(plan, part.as_bytes(), True)
+            if plan.stop: break
+        return
+    if args[0] == "printf":
+        if plan.stop: return
+        if len(args) == 2: _line(plan, "".as_bytes(), True)
+        for i in range(2, len(args)):
+            _line(plan, args[i].as_bytes(), True)
+            if plan.stop: break
+        return
     if args[0] == "echo":
         if not plan.stop:
             var text = String()
-            for i in range(1, len(args)):
-                if i > 1: text += " "
+            var newline = len(args) < 2 or args[1] != "-n"
+            var start = 1 if newline else 2
+            for i in range(start, len(args)):
+                if i > start: text += " "
                 text += args[i]
-            _line(plan, text.as_bytes(), True)
+            if newline or text: _line(plan, text.as_bytes(), newline)
         return
     var k = -1
     if plan.stages and plan.stages[0].op == HEAD:
@@ -223,8 +322,8 @@ def execute(pipe: Pipeline, mut plan: Plan) -> Int:
     var status = 0
     try:
         _generate(pipe, plan)
-        if plan.windows:
-            _flush_windows(plan)
+        if plan.needs_finish:
+            _finish(plan)
     except:
         status = 2 if pipe.commands[0].args[0] in ("rg", "grep", "ls", "sed") else 1
     try:
@@ -234,16 +333,22 @@ def execute(pipe: Pipeline, mut plan: Plan) -> Int:
         status = 1
     if status:
         var msg = String("mash: cannot read input\n")
+        if plan.sort_overflow:
+            msg = "mash: sort exceeds 64 MiB or 1000000 rows\n"
+            status = 2
         _ = external_call["write", Int](Int(2), msg.unsafe_ptr(), msg.byte_length())
     if pipe.commands[0].args[0] == "false":
         status = 1
     plan.source_status = status
-    if len(pipe.commands) == 1 and status: return status
+    if status and (len(pipe.commands) == 1 or plan.sort_overflow): return status
     if plan.stages:
         ref last = plan.stages[len(plan.stages) - 1]
         ref name = pipe.commands[len(pipe.commands) - 1].args[0]
         if last.op == COUNT:
-            print(last.matched)
+            if len(pipe.commands) == 1:
+                print(last.matched, plan.file)
+            else:
+                print(last.matched)
         elif last.op == FILTER and name != "cat":
             if last.count_only and not last.quiet and last.limit != 0 and (name == "grep" or last.matched):
                 print(last.matched)
@@ -272,8 +377,12 @@ struct Program(Movable):
                 continue
             ref plan = self.plans[i]
             plan.stop = False
+            plan.sort_overflow = False
             for j in range(len(plan.windows)):
-                plan.windows[j] = Window()
+                plan.windows[j].rows.clear()
+                plan.windows[j].next = 0
+                plan.windows[j].size = 0
+                plan.windows[j].terminated = True
             for j in range(len(plan.stages)):
                 ref stage = plan.stages[j]
                 stage.seen = 0

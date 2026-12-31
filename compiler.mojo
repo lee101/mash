@@ -15,6 +15,9 @@ comptime TR = 6
 comptime UNIQ = 7
 comptime TAIL = 8
 comptime SKIP = 9
+comptime SORT = 10
+comptime GROUP = 11
+comptime NUMBER = 12
 
 
 struct Stage(Copyable, Movable):
@@ -26,6 +29,7 @@ struct Stage(Copyable, Movable):
     var number: Bool
     var quiet: Bool
     var count_only: Bool
+    var exact: Bool
     var seen: Int
     var matched: Int
     var slot: Int
@@ -39,6 +43,7 @@ struct Stage(Copyable, Movable):
         self.number = False
         self.quiet = False
         self.count_only = False
+        self.exact = False
         self.seen = 0
         self.matched = 0
         self.slot = 0
@@ -48,11 +53,17 @@ struct Window(Copyable, Movable):
     var rows: List[String]
     var next: Int
     var terminated: Bool
+    var reverse: Bool
+    var unique: Bool
+    var size: Int
 
     def __init__(out self):
         self.rows = List[String]()
         self.next = 0
         self.terminated = True
+        self.reverse = False
+        self.unique = False
+        self.size = 0
 
 
 struct Plan(Copyable, Movable):
@@ -65,6 +76,8 @@ struct Plan(Copyable, Movable):
     var translations: List[TrOp]
     var windows: List[Window]
     var output: List[UInt8]
+    var needs_finish: Bool
+    var sort_overflow: Bool
 
     def __init__(out self):
         self.file = String()
@@ -76,6 +89,8 @@ struct Plan(Copyable, Movable):
         self.translations = List[TrOp]()
         self.windows = List[Window]()
         self.output = List[UInt8]()
+        self.needs_finish = False
+        self.sort_overflow = False
 
 
 def _operand(mut plan: Plan, args: List[String], i: Int, first: Bool) raises:
@@ -107,6 +122,9 @@ def _filter(mut plan: Plan, args: List[String], first: Bool, last: Bool) raises:
         if args[i] == "--":
             i += 1
             break
+        if args[i] == "-e":
+            i += 1
+            break
         if args[i] == "-m" and i + 1 < len(args):
             stage.limit = _count(args[i + 1])
             i += 2
@@ -122,6 +140,7 @@ def _filter(mut plan: Plan, args: List[String], first: Bool, last: Bool) raises:
             elif b == 105: stage.fold = True
             elif b == 110: stage.number = True
             elif b == 118: stage.invert = True
+            elif b == 120: stage.exact = True
             else: raise Error("unsupported search option")
         i += 1
     if i == len(args) or args[i].find("\n") >= 0:
@@ -159,6 +178,27 @@ def _sed(mut plan: Plan, args: List[String], first: Bool) raises:
     plan.stages.append(stage^)
 
 
+def _sort(mut plan: Plan, args: List[String], first: Bool) raises:
+    var window = Window()
+    var i = 1
+    while i < len(args) and args[i].startswith("-"):
+        if args[i] == "--":
+            i += 1
+            break
+        if args[i] == "-": raise Error("explicit stdin")
+        for b in args[i].as_bytes()[1:]:
+            if b == 114: window.reverse = True
+            elif b == 117: window.unique = True
+            else: raise Error("unsupported sort flag")
+        i += 1
+    _operand(plan, args, i, first)
+    var stage = Stage(SORT)
+    stage.slot = len(plan.windows)
+    plan.windows.append(window^)
+    plan.stages.append(stage^)
+    plan.needs_finish = True
+
+
 def lower(pipe: Pipeline) raises -> Plan:
     var plan = Plan()
     if len(pipe.commands) > 64:
@@ -187,6 +227,7 @@ def lower(pipe: Pipeline) raises -> Plan:
             if s.op == TAIL:
                 s.slot = len(plan.windows)
                 plan.windows.append(Window())
+                plan.needs_finish = True
             plan.stages.append(s^)
         elif name == "sed":
             _sed(plan, args, first)
@@ -205,25 +246,52 @@ def lower(pipe: Pipeline) raises -> Plan:
             stage.slot = len(plan.translations)
             plan.translations.append(TrOp(args))
             plan.stages.append(stage^)
+        elif name == "sort":
+            _sort(plan, args, first)
         elif name == "uniq":
-            _operand(plan, args, 1, first)
-            plan.stages.append(Stage(UNIQ))
+            if len(args) > 1 and args[1] in ("-c", "-d", "-u"):
+                _operand(plan, args, 2, first)
+                var group = Stage(GROUP)
+                group.slot = Int(args[1].as_bytes()[1])
+                plan.stages.append(group^)
+                plan.needs_finish = True
+            else:
+                _operand(plan, args, 1, first)
+                plan.stages.append(Stage(UNIQ))
         elif name == "grep" or name == "rg":
             _filter(plan, args, first, index + 1 == len(pipe.commands))
         elif name == "cat":
-            _operand(plan, args, 1, first)
-        elif not first and name == "wc" and len(args) == 2 and index + 1 == len(pipe.commands):
+            if len(args) > 1 and args[1] in ("-n", "-b"):
+                _operand(plan, args, 2, first)
+                var stage = Stage(NUMBER)
+                stage.pattern = args[1]
+                plan.stages.append(stage^)
+            else:
+                _operand(plan, args, 1, first)
+        elif name == "wc" and len(args) >= 2 and index + 1 == len(pipe.commands):
             if args[1] not in ("-l", "-c", "-w"):
                 raise Error("unsupported wc option")
+            _operand(plan, args, 2, first)
             var stage = Stage(COUNT)
             stage.pattern = args[1]
             plan.stages.append(stage^)
         elif first and supports_listing(args):
             if name == "ls" and len(args) > 1 and not args[len(args) - 1].startswith("-") and not Path(args[len(args) - 1]).is_dir():
                 raise Error("ls file operand")
+        elif first and name in ("basename", "dirname"):
+            if len(args) < 2 or (name == "basename" and len(args) > 3):
+                raise Error("unsupported path arguments")
+            for arg in args:
+                if arg.startswith("-") or arg.find("\n") >= 0:
+                    raise Error("unsupported path option")
+        elif first and name == "printf" and len(args) >= 2 and args[1] == "%s\\n":
+            for arg in args:
+                if arg.find("\n") >= 0: raise Error("multiline printf argument")
         elif first and name == "echo":
-            if len(args) > 1 and args[1].startswith("-"):
+            if len(args) > 1 and args[1].startswith("-") and args[1] != "-n":
                 raise Error("echo options")
+            if len(args) > 2 and args[1] == "-n" and args[2].startswith("-"):
+                raise Error("compound echo options")
             for arg in args:
                 if arg.find("\n") >= 0: raise Error("multiline echo")
         elif first and (name == "true" or name == "false") and len(args) == 1:

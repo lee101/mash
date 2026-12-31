@@ -3,6 +3,8 @@
 import os
 from pathlib import Path
 import random
+import re
+import shutil
 import subprocess
 import tempfile
 import unittest
@@ -139,20 +141,76 @@ class ShellTests(unittest.TestCase):
             "grep -v last large | tail -3 | head -2",
         ])
 
+    def test_sorting_and_runs(self):
+        self.check_cases([
+            "sort data", "sort -ur rows", "sort -r -u rows", "sort empty",
+            "sort 'no newline' | tail -1", "tail -5 data | sort | head -3",
+            "sort -r rows | head -4 | sort -u", "sort rows | uniq -c | sort -r",
+            "uniq -u rows", "uniq -d rows", "uniq -c rows | tail -2",
+            "uniq -c 'no newline'", "uniq -c empty", "uniq -c large | head -1",
+            "cut -d: -f2 rows | sort | uniq -d | wc -l",
+            "cat rows | uniq -c | head -1", "head -3 rows | uniq -c",
+            "cat rows | uniq -d | uniq -c", "sort -u large | wc -c",
+            "ls entries | sort -r | head -5", "sort data | grep absent",
+            "printf '%s\\n' z a z b a | sort | uniq -c | sort -r",
+            "printf '%s\\n' '' '' é 雪 'a b' | sort -u",
+            "printf '%s\\n' one two two | uniq -d | grep -x two",
+            "printf '%s\\n' | wc -l", "printf '%s\\n' '%s' '-n' 'a|b'",
+        ])
+
+    def test_counts_and_exact_search(self):
+        self.check_cases([
+            "wc -l data", "wc -w rows", "wc -c 'no newline'", "wc -l empty",
+            "wc -l data && echo counted", "rg -x alpha data", "grep -xvi beta data",
+            "grep -Fxn 'x.y' data", "grep -x '' data", "grep -e alpha data",
+            "rg -Fx 'x.y' data", "echo abc | grep -x ab",
+            "printf '%s\\n' -n x | grep -e -n",
+        ])
+
+    def test_paths_and_numbering(self):
+        self.check_cases([
+            "basename docs/main.mojo .mojo", "basename main main", "basename ''",
+            "basename ///", "basename 'dir/é.txt/' .txt", "basename /one/two///",
+            "dirname /usr/bin/env bare / /tmp/ ''", "dirname a//b/c// a///b ///a",
+            "dirname a/b a/c d/e | sort -u", "basename 'a/b c' | wc -w",
+            "cat -n data", "cat -b data", "cat -n 'no newline' | wc -l",
+            "cat data | cat -b | head -4", "tail -5 rows | cat -n | wc -c",
+            "echo -n", "echo -n '' | wc -l", "echo -n word | wc -c",
+            "echo -n hello; echo world", "echo -n one | sort",
+        ])
+
+    def test_readme_cookbook(self):
+        shutil.copytree(MASH.parent / "examples", self.cwd / "examples")
+        readme = (MASH.parent / "README.md").read_text(encoding="utf-8")
+        blocks = re.findall(r"^```mash\n(.*?)^```$", readme, re.S | re.M)
+        cases = [line for block in blocks for line in block.splitlines() if line.strip()]
+        self.assertGreaterEqual(len(set(cases)), 48)
+        self.assertEqual(len(cases), len(set(cases)))
+        self.check_cases(cases)
+
+    def test_sort_limit_fails_without_partial_output_or_replay(self):
+        (self.cwd / "over-limit").write_bytes(b"\n" * 1_000_001)
+        result = self.shell(MASH, "-c", "echo once; sort over-limit | head -1")
+        self.assertEqual(result.returncode, 2)
+        self.assertEqual(result.stdout, b"once\n")
+        self.assertIn(b"sort exceeds", result.stderr)
+
     def test_whole_expression_fallback(self):
         self.check_cases([
-            "echo once && printf '%s\\n' end",
+            "echo once && printf '%d\\n' 42",
             "echo once; echo \"$PWD\"",
             "echo once; grep '^a' data",
             "echo once; rg 'a.*a' data",
-            "echo once; cat data | sort | head -2",
+            "echo once; cat data | sort -n | head -2",
             "echo once; ls entries/item-0?",
             "echo once # rest is a comment",
             "echo once; echo $(pwd)",
             "echo 'one\ntwo' | head -1", "grep -c alpha data | cat",
             "sed 's/[a-z]/X/g' data", "sed -n '/^alpha/p' data",
             "cut --complement -f1 rows", "cat data | tr -d '\\n'",
-            "uniq -c rows", "tail -c 4 rows", "sed '1q' data",
+            "uniq -i rows", "tail -c 4 rows", "sed '1q' data",
+            "sort -k 2 data", "wc -lw data", "printf '%s' foo",
+            "basename -a dir/a dir/b", "echo -e 'a\\nb'", "cat -s data",
         ], native=False)
 
     def test_native_and_fallback_c_string_boundaries(self):
@@ -171,9 +229,11 @@ class ShellTests(unittest.TestCase):
             "cut -s -d: -f1", "cut -d: -f2-", "cut -c1-3", "tr -d a",
             "tr a-z A-Z", "sed p", "sed 2d", "sed -n 1,3p", "sed s/a/Z/g",
             "sed s/final//", "grep -Fv one", "grep -n a",
+            "sort", "sort -ur", "uniq -d", "uniq -c", "uniq -u",
+            "grep -x abc", "sed -n /abc/p",
         ]
         cases = []
-        for _ in range(250):
+        for _ in range(500):
             pipeline = " | ".join(rng.choices(stages, k=rng.randint(1, 6)))
             suffix = rng.choice(["", " | wc -w", " | wc -l", " | wc -c"])
             cases.append("cat fixture | " + pipeline + suffix)
@@ -185,7 +245,7 @@ class ShellTests(unittest.TestCase):
         plan = self.shell(MASH, "--explain", "-c", expr)
         self.assertEqual(plan.stdout.strip(), b"bash")
         self.assertFalse(marker.exists())
-        for bad in [expr, "echo once &&", "echo once; echo '", "echo once; sort data"]:
+        for bad in [expr, "echo once &&", "echo once; echo '", "echo once; sort -n data"]:
             with self.subTest(expr=bad):
                 result = self.shell(MASH, "--native-only", "-c", bad)
                 self.assertEqual(result.returncode, 125, result.stderr)

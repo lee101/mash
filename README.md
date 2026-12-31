@@ -1,9 +1,35 @@
 # Mash
 
-Mash compiles a small, read-only subset of Bash command strings into
-in-process Mojo pipelines. It is designed for short commands in coding
-agents, in the spirit of [zash](https://github.com/lee101/zash). It is not
-an interactive shell or a full Bash implementation.
+**Run a Bash pipeline in one process.** Mash parses a command string,
+compiles a plan, and runs supported stages in native Mojo. It targets
+the short, read-only commands that coding agents run over and over.
+Inspired by [zash](https://github.com/lee101/zash). MIT licensed.
+
+[Quick start](#quick-start) · [Cookbook](#cookbook) · [Supported commands](#native-subset) · [Embedding](#architecture-and-embedding) · [Tests and benchmarks](#checks-and-timing)
+
+## Quick start
+
+On Linux x86-64 with Pixi, GNU binutils, glibc and a C linker:
+
+```sh
+git clone https://github.com/lee101/mash.git
+cd mash
+pixi run build
+./mash --native-only -c "cut -d ' ' -f1 examples/requests.txt | sort | uniq -c"
+```
+
+The three stages share a process. The bundled [request log](examples/requests.txt)
+gives this status-code histogram:
+
+```text
+      5 200
+      1 201
+      2 404
+      2 500
+```
+
+Use `--explain` to check the execution route without running the command.
+Use `--native-only` if you never want a Bash fallback.
 
 ```sh
 pixi run build
@@ -14,7 +40,7 @@ pixi run build
 ./mash --explain -c 'echo "$HOME"'                            # bash
 ```
 
-Use Linux x86-64 with glibc, GNU binutils and cc. With Mojo
+With Mojo
 1.1.0.dev2026081105 already installed, `bash build.sh` also works. The
 executable targets the build CPU and links libc, not Python or Mojo's
 worker runtime. The serial bootstrap uses the pinned compiler's allocation
@@ -34,9 +60,111 @@ mapping and rerun the tests before changing compilers.
   and native commands can read files and special devices. Keep existing
   approvals, isolation, timeouts and output limits around agent tool calls.
 
+## Cookbook
+
+Each of the 48 lines below is a separate expression to pass to `./mash -c` from
+the repository root. Quote the **whole** expression so your outer shell
+doesn't handle the pipes. For example:
+
+```sh
+./mash --native-only -c "sed -n '3,6p' examples/requests.txt | cat -n"
+```
+
+`tests.py` extracts every cookbook line, checks that Mash plans it as
+native, and compares stdout, stderr and exit status with Bash.
+
+### Inspect a file
+
+```mash
+head -3 examples/requests.txt
+tail -n +4 examples/requests.txt | head -3
+tail -2 examples/requests.txt | cat -n
+cat -n examples/requests.txt | sed -n '3,6p'
+wc -l examples/requests.txt
+wc -c examples/requests.txt
+```
+
+### Find requests
+
+```mash
+rg -n POST examples/requests.txt
+grep -Fi get examples/requests.txt | head -2
+rg -F /favicon.ico examples/requests.txt
+grep -x '404 GET /old' examples/requests.txt
+grep -v /health examples/requests.txt | wc -l
+rg -m 2 /jobs examples/requests.txt | cut -d ' ' -f1
+```
+
+### Edit without modifying the file
+
+```mash
+sed -n '3,6p' examples/requests.txt
+sed '1,2d' examples/requests.txt | head -2
+sed -n '/POST/p' examples/requests.txt
+sed '/404/!d' examples/requests.txt
+sed 's#/docs#/guide#g' examples/requests.txt | grep guide
+sed '/500/s/POST/RETRY/' examples/requests.txt | grep RETRY
+```
+
+### Extract and translate fields
+
+```mash
+cut -d ' ' -f2,3 examples/requests.txt | head -2
+cut -b1-3 examples/requests.txt | sort -u
+cut -d ' ' -f2 examples/requests.txt | tr A-Z a-z | sort -u
+cut -d ' ' -f3 examples/requests.txt | tr -d / | head -3
+echo 'one     two' | tr -s ' '
+printf '%s\n' red green blue | tr '[:lower:]' '[:upper:]'
+```
+
+### Group and count
+
+```mash
+cut -d ' ' -f1 examples/requests.txt | sort | uniq -c
+cut -d ' ' -f3 examples/requests.txt | sort -ur
+sort examples/requests.txt | uniq -d
+sort examples/requests.txt | uniq -u
+sort examples/requests.txt | uniq -c | sort -r | head -2
+grep GET examples/requests.txt | cut -d ' ' -f3 | sort -u | wc -l
+```
+
+### Work with paths
+
+```mash
+ls -A examples | head -5
+basename examples/requests.txt .txt
+dirname examples/requests.txt
+dirname src/a src/b tests/c | sort -u
+basename 'build output/log file.txt' .txt
+ls examples | grep -F .txt && pwd
+```
+
+### Chain checks
+
+```mash
+grep -q 500 examples/requests.txt && echo errors
+rg -q DELETE examples/requests.txt || echo 'no deletes'
+false && echo skipped || echo recovered
+true && echo ready; echo done
+echo -n 'requests: '; cat examples/requests.txt | wc -l
+printf '%s\n' ok ok failed | grep -xc ok
+```
+
+### Try edge cases
+
+```mash
+printf '%s\n' 'two words' '' last | cat -b
+printf '%s\n' 'a|b' 'a&b' | grep -F 'a|b'
+printf '%s\n' -n other | grep -e -n
+echo -n 'no final newline' | wc -l
+printf '%s\n' one two one | sort | uniq -c | wc -w
+printf '%s\n' a:b plain c:d | cut -s -d: -f2
+```
+
 ## Native subset
 
-Noninteractive UTF-8 text, C-locale sorting and ASCII case folding. Use
+Mash supports 19 command names for noninteractive UTF-8 text, with
+C-locale sorting and ASCII case folding. Use
 ordinary, backslash-escaped, single- or double-quoted literal words. Lists
 support `;`, `&&`, `||` and pipelines up to 64 commands, with the last
 command's status (no pipefail).
@@ -44,15 +172,18 @@ command's status (no pipefail).
 | Command | Fast path |
 | --- | --- |
 | `ls` | one directory, `-1`, `-a`, `-A`; one name per line |
-| `pwd`, `true`, `false`, `echo` | no options; single-line echo arguments |
-| `cat` | one file or pipeline pass-through |
+| `pwd`, `true`, `false` | no options |
+| `echo`, `printf` | single-line arguments; optional `echo -n`; printf format exactly `%s\n` |
+| `basename`, `dirname` | one name with optional suffix for basename; one or more paths for dirname |
+| `cat` | one file or pipeline pass-through, `-n` or `-b` for numbering |
 | `head`, `tail` | default 10, `-N`, `-nN` or `-n N`, file or pipe; also `tail -n +N` |
 | `sed` | single script, optional `-n` and `-e`, print, delete or literal substitution |
 | `cut` | `-f`, `-b`, `-c` with ranges, ASCII `-d` and `-s`; file or pipe |
 | `tr` | pipeline only; ASCII translations, ranges, selected classes, `-d` or `-s` |
-| `uniq` | adjacent identical lines, no options |
-| `grep`, `rg` | literal pattern, one file or pipe, `-Fivn`, `-m N`, terminal `-c` or `-q` |
-| `wc` | final pipeline stage; one of `-l` (LF), `-w` (C whitespace) or `-c` (bytes) |
+| `sort` | C-locale text order; `-r`, `-u`, or both. In-memory only |
+| `uniq` | adjacent runs, optionally `-c` (counts), `-d` (repeated) or `-u` (singletons) |
+| `grep`, `rg` | literal pattern, one file or pipe, `-Fivnx`, `-e PATTERN`, `-m N`, terminal `-c` or `-q` |
+| `wc` | one file or final pipeline stage; one of `-l` (LF), `-w` (C whitespace) or `-c` (bytes) |
 
 Examples: `sed -n '10,20p'`, `sed '1d'`, `sed '/debug/!d'`,
 `sed 's#old#new#g'`, `cut -d: -f1,3-`, `tr '[:lower:]' '[:upper:]'`.
@@ -82,7 +213,10 @@ Sed skips unmatched substitutions and stops early on bounded quiet print
 ranges. Contiguous cut fields borrow the line buffer. ASCII case conversion
 uses SIMD. Tail scans seekable files backward in 16 KiB blocks and retains
 at most N rows for intermediate streams. Long lines and large N still cost
-memory. Output batches up to 64 KiB, so this is not a line-buffered monitor.
+memory. Sort materializes rows and returns an error above 64 MiB of row
+payload or 1,000,000 rows per sort. These limits don't include allocation
+overhead. Use GNU sort directly for larger inputs. Output batches up to
+64 KiB, so this is not a line-buffered monitor.
 The vendored MIT [mash-search](https://github.com/lee101/mash-search)
 matcher probes first and last bytes of candidate starts in SIMD batches.
 
@@ -114,23 +248,35 @@ statuses. This is an integration protocol, not an authority boundary.
 
 ## Checks and timing
 
-`pixi run test` runs the Mojo parser, listing, text operators and plan-reuse checks plus
-`python3 tests.py` for differential checks against Bash, GNU tools and
-ripgrep. Run `python3 bench.py --runs 20` after building. It checks output
-parity and alternates fresh process launches with warm filesystem caches.
+Tests also require Python 3, Bash, GNU coreutils, grep, sed and ripgrep.
+
+```sh
+pixi run test                       # build, Mojo units and CLI behavior
+python3 tests.py -v                 # CLI only, after building
+python3 tests.py -k readme          # cookbook only
+python3 bench.py --runs 20          # verify output before timing
+```
+
+The six Mojo suites cover parsing, directory listings, sed, cut, tr and
+repeated plan execution. The CLI suite compares 500 seeded pipeline
+compositions plus the cookbook and targeted cases against Bash. It also
+checks unsupported syntax, no partial execution, session markers, quoting,
+UTF-8, long rows and missing final newlines. These are behavioral checks,
+not a line-coverage percentage or a guarantee of Bash compatibility.
+The benchmark alternates fresh process launches with warm filesystem caches.
 
 One shared Linux host, median wall time in ms, 20 pairs, including startup:
 
 | Expression | Bash | Mash |
 | --- | ---: | ---: |
-| `pwd && echo ok` | 2.993 | 1.574 |
-| `ls entries \| head -20 && pwd` | 6.299 | 1.954 |
-| `cat data \| grep -F needle \| head -20` | 6.212 | 1.707 |
-| `rg -F needle data \| wc -l` | 8.599 | 3.734 |
-| `sed -n '100,120p' data \| cut -d ' ' -f2 \| tr a-z A-Z \| uniq` | 6.982 | 1.553 |
-| `sed 's/needle/match/g' data \| grep -F match \| wc -l` | 10.982 | 5.334 |
-| `tail -n 20 data \| cut -d ' ' -f1` | 4.982 | 1.469 |
-| `cut -d ' ' -f2 data \| uniq \| wc -l` | 9.249 | 4.905 |
+| `pwd && echo ok` | 2.917 | 1.383 |
+| `ls entries \| head -20 && pwd` | 5.762 | 1.779 |
+| `cat data \| grep -F needle \| head -20` | 5.989 | 1.529 |
+| `rg -F needle data \| wc -l` | 7.250 | 4.060 |
+| `sed -n '100,120p' data \| cut -d ' ' -f2 \| tr a-z A-Z \| uniq` | 7.176 | 1.412 |
+| `sed 's/needle/match/g' data \| grep -F match \| wc -l` | 11.524 | 5.671 |
+| `tail -n 20 data \| cut -d ' ' -f1` | 5.362 | 1.479 |
+| `cut -d ' ' -f2 data \| uniq \| wc -l` | 9.695 | 5.748 |
 
 These are small synthetic command workloads (512 entries or 16,384
 text lines), not general shell, recursive search or end-to-end agent
